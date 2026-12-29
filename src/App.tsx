@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   ArrowLeft,
-  ArrowRight,
   Atom,
   Bell,
   BookMarked,
@@ -12,12 +11,10 @@ import {
   ChevronRight,
   ClipboardList,
   Clock,
-  Download,
   ExternalLink,
   FileText,
   FlaskConical,
   FolderOpen,
-  GraduationCap,
   Heart,
   History as HistoryIcon,
   Home,
@@ -26,15 +23,14 @@ import {
   Loader2,
   Lock,
   LogOut,
-  Mail,
   Megaphone,
   Play,
-  Radio,
   RefreshCw,
   Search,
   Send,
   Share2,
   Trash2,
+  Unlock,
   X,
 } from 'lucide-react';
 import {
@@ -56,15 +52,14 @@ import {
   getSavedDishaCreds,
   saveDishaCreds,
   clearDishaCreds,
+  setGuestMode,
+  SelectedApp,
+  getSelectedApp,
+  saveSelectedApp,
+  clearSelectedApp,
+  getAppIdFromUrl,
+  syncAppUrl,
   buildOpenPdfNewTabUrl,
-  buildDownloadVideoUrl,
-  startLectureDownloadJob,
-  getLectureDownloadStatus,
-  cancelLectureDownloadJob,
-  triggerPreparedFileDownload,
-  saveVideoFileToDeviceGallery,
-  canUseNativeGalleryShare,
-  GB_IMMUTABLE_BRAND,
 } from './lib/dishaApi';
 import {
   OfflineItem,
@@ -72,9 +67,11 @@ import {
   getOfflineDownloads,
 } from './lib/storage';
 import { VideoPlayerView, PdfViewerView } from './components/VideoModalAndPdfViewer';
+import { AppSelectorModal } from './components/AppSelectorModal';
 import { DishaLoginGateModal } from './components/DishaLoginGateModal';
 import { HumanVerificationGate } from './components/HumanVerificationGate';
 import { SplashScreen } from './components/SplashScreen';
+import { TestSeriesSection } from './components/TestSeriesSection';
 
 const LOGO_URL = '/assets/aistudio/hrry-logo_20a2e5c1.png';
 const FALLBACK_IMAGE = '/assets/aistudio/hrry-logo_20a2e5c1.png';
@@ -83,10 +80,10 @@ const TELEGRAM_URL = 'https://t.me/hrbseb10thallcorse';
 type ViewState =
   | { type: 'study_dashboard' }
   | { type: 'home' }
+  | { type: 'testseries' }
   | { type: 'live' }
   | { type: 'wishlist' }
   | { type: 'download' }
-  | { type: 'contact' }
   | { type: 'subjects'; batch: BatchItem }
   | { type: 'chapters'; batch: BatchItem; subject: SubjectItem }
   | { type: 'lectures'; batch: BatchItem; subject: SubjectItem; chapter: ChapterItem };
@@ -105,22 +102,7 @@ interface SavedOfflineItem {
   fileSize?: number;
 }
 
-interface ActiveDownloadTask {
-  lectureId: string;
-  jobId?: string;
-  title: string;
-  batchTitle: string;
-  subjectTitle: string;
-  quality: string;
-  status: 'preparing' | 'downloading' | 'converting' | 'ready' | 'failed';
-  progress: number;
-  message: string;
-  downloadUrl?: string;
-  filename?: string;
-  fileSize?: number;
-}
-
-type CategoryFilter = 'all' | '12th' | '11th' | 'crash' | 'foundation';
+type AccessFilter = 'all' | 'unlocked' | 'locked' | 'free';
 
 function formatReadableDate(rawDate?: string, fallback = '30 May 2027'): string {
   if (!rawDate) return fallback;
@@ -195,11 +177,12 @@ export function App() {
   const [view, setView] = useState<ViewState>({ type: 'study_dashboard' });
   const [batches, setBatches] = useState<BatchItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+  const [accessFilter, setAccessFilter] = useState<AccessFilter>('all');
   const [loadingBatches, setLoadingBatches] = useState(true);
-  const [visibleBatchCount, setVisibleBatchCount] = useState(15);
+  const [visibleBatchCount, setVisibleBatchCount] = useState(24);
 
   const [subjects, setSubjects] = useState<SubjectItem[]>([]);
+  const [subjectsAuthReason, setSubjectsAuthReason] = useState<string>('');
   const [loadingSubjects, setLoadingSubjects] = useState(false);
   const [subjectTab, setSubjectTab] = useState<'subjects' | 'live' | 'overview'>('subjects');
 
@@ -214,9 +197,55 @@ export function App() {
   const [lectureTab, setLectureTab] = useState<'all' | 'lectures' | 'pdfs'>('all');
   const [lectureSearch, setLectureSearch] = useState('');
 
+  const [selectedApp, setSelectedApp] = useState<SelectedApp | null>(() => {
+    const urlAppParam = getAppIdFromUrl();
+    const saved = getSelectedApp();
+    if (urlAppParam) {
+      if (saved && (saved.id === urlAppParam || saved.slug === urlAppParam)) return saved;
+      if (urlAppParam === 'default' || urlAppParam === 'disha-online-classes') {
+        return {
+          id: 'default',
+          slug: 'disha-online-classes',
+          name: 'Disha Online Classes',
+          courseCount: 0,
+          isActive: true,
+          subtitle: 'Class 9th – 12th Board',
+          isFeatured: true,
+        };
+      }
+      if (urlAppParam === 'eduteria' || urlAppParam === 'edu-teria') {
+        return {
+          id: 'eduteria',
+          slug: 'edu-teria',
+          name: 'Edu Teria',
+          courseCount: 0,
+          isActive: true,
+          subtitle: 'BPSC · UPSC · Bihar Exams',
+          isFeatured: true,
+        };
+      }
+      if (urlAppParam === 'futurekul' || urlAppParam === 'featurkul') {
+        return {
+          id: 'futurekul',
+          slug: 'futurekul',
+          name: 'Futurekul',
+          courseCount: 0,
+          isActive: true,
+          subtitle: 'Railway · SSC · Science & Maths',
+          isFeatured: true,
+        };
+      }
+      return null;
+    }
+    return saved;
+  });
+  const activeAppName = selectedApp?.name || 'App';
+
   const [wishlistIds, setWishlistIds] = useState<string[]>(() => {
     try {
-      const raw = localStorage.getItem('gb_study_wishlist_ids_v2');
+      const app = getSelectedApp();
+      const key = app ? `gb_study_wishlist_ids_${app.id}` : 'gb_study_wishlist_ids_v2';
+      const raw = localStorage.getItem(key);
       return raw ? JSON.parse(raw) : [];
     } catch {
       return [];
@@ -232,10 +261,6 @@ export function App() {
     }
   });
   const [offlineItems, setOfflineItems] = useState<OfflineItem[]>([]);
-  const [downloadQuality, setDownloadQuality] = useState<'360p' | '480p' | '720p'>('480p');
-  const [activeDownloadTasks, setActiveDownloadTasks] = useState<Record<string, ActiveDownloadTask>>({});
-  const downloadPollTimersRef = useRef<Record<string, number>>({});
-  const [savingGalleryId, setSavingGalleryId] = useState<string | null>(null);
 
   const [activeVideo, setActiveVideo] = useState<{
     title: string;
@@ -259,10 +284,9 @@ export function App() {
   const [loadingVideoId, setLoadingVideoId] = useState<string | null>(null);
 
   const [liveNowList, setLiveNowList] = useState<LiveClassItem[]>([]);
-  const [upcomingLiveList, setUpcomingLiveList] = useState<LiveClassItem[]>([]);
   const [recentLiveList, setRecentLiveList] = useState<LiveClassItem[]>([]);
   const [loadingLive, setLoadingLive] = useState(false);
-  const [liveSectionFilter, setLiveSectionFilter] = useState<'all' | 'live' | 'upcoming' | 'recent'>('all');
+  const [liveSectionFilter, setLiveSectionFilter] = useState<'all' | 'live' | 'recent'>('all');
 
   const [activePdf, setActivePdf] = useState<{
     title: string;
@@ -284,6 +308,9 @@ export function App() {
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [hasCustomToken, setHasCustomToken] = useState<boolean>(() => Boolean(getSavedDishaCreds()));
+  const [showLoginPrompt, setShowLoginPrompt] = useState(false);
+  const [loginPromptMsg, setLoginPromptMsg] = useState<string | null>(null);
+  const [deepLinkLoading, setDeepLinkLoading] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -366,7 +393,6 @@ export function App() {
     try {
       const res = await fetchLiveClasses(batchId);
       setLiveNowList(res.liveNow);
-      setUpcomingLiveList(res.upcoming);
       setRecentLiveList(res.recentLive);
     } catch {
       // silent
@@ -377,17 +403,29 @@ export function App() {
 
   useEffect(() => {
     const onLoginRequired = () => {
+      if (selectedApp?.id === 'eduteria' || selectedApp?.id === 'futurekul') return;
       setHasCustomToken(false);
       setActiveVideo(null);
       setActivePdf(null);
-      showToast('Please sign in with your Disha account.');
+      showToast(`Please sign in with your ${activeAppName} account.`);
+    };
+    const onLoginPrompt = (ev: Event) => {
+      if (selectedApp?.id === 'eduteria' || selectedApp?.id === 'futurekul') return;
+      const detail = (ev as CustomEvent)?.detail;
+      const msg = detail?.message || `Sign in with your ${activeAppName} account to unlock this content.`;
+      setLoginPromptMsg(msg);
+      setShowLoginPrompt(true);
     };
     window.addEventListener('gb:login-required', onLoginRequired);
-    return () => window.removeEventListener('gb:login-required', onLoginRequired);
-  }, [showToast]);
+    window.addEventListener('gb:login-prompt', onLoginPrompt);
+    return () => {
+      window.removeEventListener('gb:login-required', onLoginRequired);
+      window.removeEventListener('gb:login-prompt', onLoginPrompt);
+    };
+  }, [showToast, activeAppName, selectedApp]);
 
   useEffect(() => {
-    if (!hasCustomToken) {
+    if (!selectedApp || (!hasCustomToken && selectedApp.id !== 'eduteria' && selectedApp.id !== 'futurekul')) {
       setLoadingBatches(false);
       return;
     }
@@ -397,15 +435,16 @@ export function App() {
       loadBatches(true);
     }, 45000);
     return () => window.clearInterval(interval);
-  }, [hasCustomToken, loadBatches, loadLiveClasses]);
+  }, [selectedApp, hasCustomToken, loadBatches, loadLiveClasses]);
 
   useEffect(() => {
     try {
-      localStorage.setItem('gb_study_wishlist_ids_v2', JSON.stringify(wishlistIds));
+      const key = selectedApp ? `gb_study_wishlist_ids_${selectedApp.id}` : 'gb_study_wishlist_ids_v2';
+      localStorage.setItem(key, JSON.stringify(wishlistIds));
     } catch {
       // ignore
     }
-  }, [wishlistIds]);
+  }, [wishlistIds, selectedApp]);
 
   useEffect(() => {
     try {
@@ -494,260 +533,6 @@ export function App() {
     };
   }, []);
 
-  useEffect(() => {
-    return () => {
-      for (const timer of Object.values(downloadPollTimersRef.current)) {
-        window.clearInterval(timer);
-      }
-      downloadPollTimersRef.current = {};
-    };
-  }, []);
-
-  const stopDownloadPolling = useCallback((lectureId: string) => {
-    const existingTimer = downloadPollTimersRef.current[lectureId];
-    if (existingTimer) {
-      window.clearInterval(existingTimer);
-      delete downloadPollTimersRef.current[lectureId];
-    }
-  }, []);
-
-  const handleCancelDownloadTask = useCallback(
-    async (lectureId: string) => {
-      stopDownloadPolling(lectureId);
-      const task = activeDownloadTasks[lectureId];
-      if (task?.jobId) {
-        await cancelLectureDownloadJob(task.jobId);
-      }
-      setActiveDownloadTasks((prev) => {
-        const next = { ...prev };
-        delete next[lectureId];
-        return next;
-      });
-      showToast('Download cancelled');
-    },
-    [activeDownloadTasks, stopDownloadPolling, showToast]
-  );
-
-  const handleSaveTaskToGallery = useCallback(
-    async (lectureId: string, downloadUrl: string, filename: string, title: string) => {
-      setSavingGalleryId(lectureId);
-      try {
-        const mode = await saveVideoFileToDeviceGallery(downloadUrl, filename, title);
-        if (mode === 'shared') {
-          showToast('Tap "Save Video" in the share sheet to save to Gallery.');
-        } else {
-          showToast('MP4 saved to Downloads & Phone Gallery.');
-        }
-      } finally {
-        setSavingGalleryId(null);
-      }
-    },
-    [showToast]
-  );
-
-  const handleDownloadLecture = async (
-    batchId: string,
-    batchName: string,
-    subjectName: string,
-    chapterId: string,
-    lec: {
-      id: string;
-      title: string;
-      chapterId?: string;
-      resolvedBatchId?: string;
-      streamUrl?: string;
-      videoId?: string;
-    },
-    preferredQuality?: string
-  ) => {
-    const effectiveBatchId = lec.resolvedBatchId || batchId;
-    const effectiveChapterId = lec.chapterId || chapterId || '';
-    const chosenQuality = (preferredQuality || downloadQuality || '480p').trim();
-    const existingTask = activeDownloadTasks[lec.id];
-
-    if (
-      existingTask &&
-      (existingTask.status === 'preparing' ||
-        existingTask.status === 'downloading' ||
-        existingTask.status === 'converting')
-    ) {
-      showToast(`Downloading ${lec.title} (${existingTask.progress}%)`);
-      return;
-    }
-
-    if (existingTask?.status === 'ready' && existingTask.downloadUrl) {
-      triggerPreparedFileDownload(existingTask.downloadUrl, existingTask.filename || lec.title);
-      showToast('Saving MP4 to Downloads & Phone Gallery...');
-      return;
-    }
-
-    stopDownloadPolling(lec.id);
-    setActiveDownloadTasks((prev) => ({
-      ...prev,
-      [lec.id]: {
-        lectureId: lec.id,
-        title: lec.title,
-        batchTitle: batchName,
-        subjectTitle: subjectName,
-        quality: chosenQuality,
-        status: 'preparing',
-        progress: 4,
-        message: `Preparing ${chosenQuality} MP4...`,
-      },
-    }));
-
-    try {
-      const started = await startLectureDownloadJob({
-        batchId: effectiveBatchId,
-        lectureId: lec.id,
-        chapterId: effectiveChapterId,
-        title: lec.title,
-        quality: chosenQuality,
-        streamUrl: lec.streamUrl,
-        videoId: lec.videoId,
-      });
-
-      setActiveDownloadTasks((prev) => ({
-        ...prev,
-        [lec.id]: {
-          lectureId: lec.id,
-          jobId: started.jobId,
-          title: lec.title,
-          batchTitle: batchName,
-          subjectTitle: subjectName,
-          quality: chosenQuality,
-          status: started.status === 'cancelled' ? 'failed' : started.status,
-          progress: started.progress,
-          message: started.message,
-          filename: started.filename,
-        },
-      }));
-
-      const pollOnce = async () => {
-        try {
-          const st = await getLectureDownloadStatus(started.jobId);
-          if (st.status === 'ready' && st.downloadUrl) {
-            stopDownloadPolling(lec.id);
-            setActiveDownloadTasks((prev) => ({
-              ...prev,
-              [lec.id]: {
-                lectureId: lec.id,
-                jobId: started.jobId,
-                title: lec.title,
-                batchTitle: batchName,
-                subjectTitle: subjectName,
-                quality: chosenQuality,
-                status: 'ready',
-                progress: 100,
-                message: 'Saved to Downloads (.mp4)',
-                downloadUrl: st.downloadUrl,
-                filename: st.filename,
-                fileSize: st.fileSize,
-              },
-            }));
-
-            triggerPreparedFileDownload(st.downloadUrl, st.filename || lec.title);
-            saveToOfflineList({
-              id: `video-${lec.id}`,
-              title: lec.title,
-              batchTitle: batchName,
-              subjectTitle: subjectName,
-              type: 'video',
-              url: buildDownloadVideoUrl({
-                batchId: effectiveBatchId,
-                lectureId: lec.id,
-                chapterId: effectiveChapterId,
-                title: lec.title,
-                streamUrl: lec.streamUrl,
-                videoId: lec.videoId,
-              }),
-              batchId: effectiveBatchId,
-              chapterId: effectiveChapterId,
-              lectureId: lec.id,
-            });
-            showToast('MP4 ready! Saved to Downloads & Gallery.');
-          } else if (st.status === 'failed' || st.status === 'cancelled') {
-            stopDownloadPolling(lec.id);
-            setActiveDownloadTasks((prev) => ({
-              ...prev,
-              [lec.id]: {
-                lectureId: lec.id,
-                jobId: started.jobId,
-                title: lec.title,
-                batchTitle: batchName,
-                subjectTitle: subjectName,
-                quality: chosenQuality,
-                status: 'failed',
-                progress: 0,
-                message: st.error || st.message || 'Download failed',
-              },
-            }));
-            showToast(st.error || 'Could not download this lecture.');
-          } else {
-            const safeStatus: ActiveDownloadTask['status'] =
-              st.status === 'preparing' ||
-              st.status === 'downloading' ||
-              st.status === 'converting' ||
-              st.status === 'ready'
-                ? st.status
-                : 'failed';
-            setActiveDownloadTasks((prev) => ({
-              ...prev,
-              [lec.id]: {
-                lectureId: lec.id,
-                jobId: started.jobId,
-                title: lec.title,
-                batchTitle: batchName,
-                subjectTitle: subjectName,
-                quality: chosenQuality,
-                status: safeStatus,
-                progress: st.progress,
-                message: st.message || `Downloading (${st.progress}%)...`,
-                filename: st.filename,
-              },
-            }));
-          }
-        } catch (pollErr: any) {
-          stopDownloadPolling(lec.id);
-          setActiveDownloadTasks((prev) => ({
-            ...prev,
-            [lec.id]: {
-              lectureId: lec.id,
-              jobId: started.jobId,
-              title: lec.title,
-              batchTitle: batchName,
-              subjectTitle: subjectName,
-              quality: chosenQuality,
-              status: 'failed',
-              progress: 0,
-              message: pollErr?.message || 'Download connection lost',
-            },
-          }));
-        }
-      };
-
-      const timer = window.setInterval(pollOnce, 1000);
-      downloadPollTimersRef.current[lec.id] = timer;
-      void pollOnce();
-    } catch (err: any) {
-      stopDownloadPolling(lec.id);
-      setActiveDownloadTasks((prev) => ({
-        ...prev,
-        [lec.id]: {
-          lectureId: lec.id,
-          title: lec.title,
-          batchTitle: batchName,
-          subjectTitle: subjectName,
-          quality: chosenQuality,
-          status: 'failed',
-          progress: 0,
-          message: err?.message || 'Download unavailable',
-        },
-      }));
-      showToast(err?.message || 'Download failed');
-    }
-  };
-
   const handleOpenPdf = (params: {
     batchId: string;
     batchName: string;
@@ -791,10 +576,16 @@ export function App() {
     setSubjectTab('subjects');
     setLoadingSubjects(true);
     setSubjects([]);
+    setSubjectsAuthReason('');
     window.scrollTo({ top: 0, behavior: 'smooth' });
     try {
       const res = await fetchSubjects(batch.id);
       setSubjects(res.data);
+      if (res.authRequired && res.data.length === 0) {
+        setSubjectsAuthReason(
+          res.emptyReason || `Sign in with your enrolled ${activeAppName} account to view subjects and lectures.`
+        );
+      }
     } catch (e: any) {
       showToast(e?.message || 'Failed to load subjects');
     } finally {
@@ -922,12 +713,11 @@ export function App() {
       );
       const resolvedStreamUrl =
         details.streamUrl || (isSafeFallbackStream(lec.streamUrl) ? lec.streamUrl : '') || '';
-      const resolvedEmbedUrl = resolvedStreamUrl
-        ? details.embedUrl || ''
-        : details.embedUrl ||
-          details.playerUrl ||
-          (lec.embedUrl && !lec.embedUrl.includes('/api/disha-player') ? lec.embedUrl : '') ||
-          '';
+      const resolvedEmbedUrl =
+        details.embedUrl ||
+        details.playerUrl ||
+        (lec.embedUrl && !lec.embedUrl.includes('/api/disha-player') ? lec.embedUrl : '') ||
+        '';
       const resolvedVideoId = details.videoId || lec.videoId || '';
 
       saveToOfflineList({
@@ -936,14 +726,7 @@ export function App() {
         batchTitle: batch.name,
         subjectTitle: subjectName,
         type: 'video',
-        url: buildDownloadVideoUrl({
-          batchId: effectiveBatchId,
-          lectureId: lec.id,
-          chapterId: effectiveChapterId,
-          title: lec.title || details.title,
-          streamUrl: resolvedStreamUrl,
-          videoId: resolvedVideoId,
-        }),
+        url: '',
         batchId: effectiveBatchId,
         chapterId: effectiveChapterId,
         lectureId: lec.id,
@@ -989,14 +772,7 @@ export function App() {
           batchTitle: batch.name,
           subjectTitle: subjectName,
           type: 'video',
-          url: buildDownloadVideoUrl({
-            batchId: effectiveBatchId,
-            lectureId: lec.id,
-            chapterId: effectiveChapterId,
-            title: lec.title,
-            streamUrl: safeLecStream,
-            videoId: lec.videoId,
-          }),
+          url: '',
           batchId: effectiveBatchId,
           chapterId: effectiveChapterId,
           lectureId: lec.id,
@@ -1022,7 +798,12 @@ export function App() {
         });
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } else {
-        showToast(e?.message || 'Failed to load video details');
+        const rawErr = String(e?.message || '').trim();
+        const friendlyFallback =
+          'Ek baar apne us account se login karein jisse aapne ye course liya hai, ya phir apne us dost ko bolein ki woh apna ID aur password daal kar sign in kar le.';
+        const isGenericStreamErr =
+          !rawErr || /unable to load|failed to load|video stream|batch subscription/i.test(rawErr);
+        showToast(isGenericStreamErr ? friendlyFallback : rawErr);
       }
     } finally {
       setLoadingVideoId(null);
@@ -1045,7 +826,7 @@ export function App() {
     } else if (view.type === 'chapters') {
       openBatch(view.batch);
     } else if (view.type === 'subjects') {
-      setView({ type: 'home' });
+      setView({ type: 'study_dashboard' });
     } else if (view.type !== 'study_dashboard') {
       setView({ type: 'study_dashboard' });
     } else {
@@ -1060,9 +841,10 @@ export function App() {
     try {
       if (authMode === 'credentials') {
         await loginDishaDirect(phoneInput, passwordInput);
+        setGuestMode(false);
         setHasCustomToken(true);
         setShowAuthModal(false);
-        showToast('Logged in to Disha Classes!');
+        showToast(`Logged in to ${activeAppName}!`);
         loadBatches(false);
       } else {
         const cleanUid = userIdInput.trim();
@@ -1074,21 +856,29 @@ export function App() {
         }
         const checkRes = await fetch('/api/public/disha-record', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: cleanUid, token: cleanTok }),
+          headers: {
+            'Content-Type': 'application/json',
+            ...(selectedApp?.id ? { 'x-app-id': selectedApp.id } : {}),
+          },
+          body: JSON.stringify({
+            appId: selectedApp?.id || '',
+            userId: cleanUid,
+            token: cleanTok,
+          }),
         });
         const checkJson = await checkRes.json().catch(() => null);
         if (!checkRes.ok || !checkJson?.success) {
-          throw new Error(checkJson?.error || 'Invalid Disha User ID or JWT Token.');
+          throw new Error(checkJson?.error || `Invalid ${activeAppName} User ID or JWT Token.`);
         }
         saveDishaCreds({
           userId: cleanUid,
           token: cleanTok,
           name: checkJson?.data?.name || '',
         });
+        setGuestMode(false);
         setHasCustomToken(true);
         setShowAuthModal(false);
-        showToast('Disha account switched!');
+        showToast(`${activeAppName} account switched!`);
         loadBatches(false);
       }
     } catch (err: any) {
@@ -1098,45 +888,183 @@ export function App() {
     }
   };
 
-  const handleDishaLogout = () => {
-    clearDishaCreds();
-    setHasCustomToken(false);
+  const resetAppScopedState = useCallback(() => {
+    setBatches([]);
+    setSubjects([]);
+    setChapters([]);
+    setLectures([]);
+    setPdfs([]);
+    setSubFolders([]);
+    setFolderHistory([]);
+    setLiveNowList([]);
+    setRecentLiveList([]);
+    setActiveVideo(null);
+    setActivePdf(null);
+    setSearchQuery('');
+    setLectureSearch('');
+    setView({ type: 'study_dashboard' });
+    setShowAuthModal(false);
+    setAuthError(null);
     setTokenInput('');
     setUserIdInput('');
     setPhoneInput('');
     setPasswordInput('');
-    setActiveVideo(null);
-    setActivePdf(null);
-    setShowAuthModal(false);
-    showToast('Logged out from Disha account');
+  }, []);
+
+  const handleSelectApp = useCallback((app: SelectedApp) => {
+    resetAppScopedState();
+    saveSelectedApp(app);
+    syncAppUrl(app);
+    setSelectedApp(app);
+    if (typeof document !== 'undefined') {
+      document.title = `${app.name} — hrrydoc`;
+    }
+    try {
+      const raw = localStorage.getItem(`gb_study_wishlist_ids_${app.id}`);
+      setWishlistIds(raw ? JSON.parse(raw) : []);
+    } catch {
+      setWishlistIds([]);
+    }
+    setGuestMode(false);
+    const credsExist = Boolean(getSavedDishaCreds(app.id));
+    setHasCustomToken(credsExist);
+    setAccessFilter('all');
+    setShowLoginPrompt(false);
+    setLoginPromptMsg(null);
+  }, [resetAppScopedState]);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.title = selectedApp ? `${selectedApp.name} — hrrydoc` : 'hrrydoc';
+    }
+  }, [selectedApp]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const params = new URLSearchParams(window.location.search);
+    const appParam = getAppIdFromUrl();
+    const openLogin = params.get('login') === '1';
+    if (!appParam) return;
+
+    const applyDeepLink = (app: SelectedApp) => {
+      if (cancelled) return;
+      handleSelectApp(app);
+      if (openLogin && !getSavedDishaCreds(app.id)) {
+        setLoginPromptMsg(`Sign in to ${app.name} to access your courses.`);
+        setShowLoginPrompt(true);
+      }
+    };
+
+    if (appParam === 'default' || appParam === 'disha-online-classes') {
+      applyDeepLink({
+        id: 'default',
+        slug: 'disha-online-classes',
+        name: 'Disha Online Classes',
+        courseCount: 0,
+        isActive: true,
+        subtitle: 'Class 9th – 12th Board',
+        isFeatured: true,
+      });
+      return;
+    }
+
+    if (appParam === 'eduteria' || appParam === 'edu-teria') {
+      applyDeepLink({
+        id: 'eduteria',
+        slug: 'edu-teria',
+        name: 'Edu Teria',
+        courseCount: 0,
+        isActive: true,
+        subtitle: 'BPSC · UPSC · Bihar Exams',
+        isFeatured: true,
+      });
+      return;
+    }
+
+    if (appParam === 'futurekul' || appParam === 'featurkul') {
+      applyDeepLink({
+        id: 'futurekul',
+        slug: 'futurekul',
+        name: 'Futurekul',
+        courseCount: 0,
+        isActive: true,
+        subtitle: 'Railway · SSC · Science & Maths',
+        isFeatured: true,
+      });
+      return;
+    }
+
+    const existing = getSelectedApp();
+    if (existing && (existing.id === appParam || existing.slug === appParam) && existing.slug) {
+      applyDeepLink(existing);
+      return;
+    }
+
+    setDeepLinkLoading(true);
+    fetch(`/api/apps?id=${encodeURIComponent(appParam)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (json?.success && json?.item?.id) {
+          applyDeepLink({
+            id: json.item.id,
+            slug: json.item.slug,
+            name: json.item.name,
+            courseCount: typeof json.item.courseCount === 'number' ? json.item.courseCount : 0,
+            isActive: Boolean(json.item.isActive),
+          });
+        } else if (!cancelled) {
+          syncAppUrl(null);
+        }
+      })
+      .catch(() => {
+        // leave current state unchanged if lookup fails
+      })
+      .finally(() => {
+        if (!cancelled) setDeepLinkLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [handleSelectApp]);
+
+  const handleChangeApp = useCallback(() => {
+    clearSelectedApp();
+    resetAppScopedState();
+    setSelectedApp(null);
+    setHasCustomToken(false);
+    setShowLoginPrompt(false);
+    setLoginPromptMsg(null);
+    syncAppUrl(null);
+  }, [resetAppScopedState]);
+
+  const handleDishaLogout = () => {
+    clearDishaCreds();
+    setGuestMode(false);
+    setHasCustomToken(false);
+    resetAppScopedState();
+    showToast(`Logged out from ${activeAppName} account`);
   };
 
-  const matchesCategory = (batch: BatchItem, filter: CategoryFilter): boolean => {
+  const isBatchUnlocked = (b: BatchItem): boolean =>
+    Boolean(b.isUnlocked ?? b.isEnrolled ?? b.isFree ?? Number(b.price) === 0);
+
+  const unlockedCount = batches.filter((b) => isBatchUnlocked(b)).length;
+  const freeCount = batches.filter((b) => Boolean(b.isFree ?? Number(b.price) === 0)).length;
+  const lockedCount = batches.length - unlockedCount;
+
+  const matchesAccessFilter = (batch: BatchItem, filter: AccessFilter): boolean => {
     if (filter === 'all') return true;
-    const t = batch.name.toLowerCase();
-    if (filter === 'crash') return t.includes('crash') || t.includes('क्रैश');
-    if (filter === '12th') return t.includes('12th') && !t.includes('crash');
-    if (filter === '11th') return t.includes('11th');
-    if (filter === 'foundation') {
-      return (
-        t.includes('10th') ||
-        t.includes('9th') ||
-        t.includes('free') ||
-        t.includes('youtube') ||
-        t.includes('basic') ||
-        t.includes('spoken') ||
-        t.includes('navodaya') ||
-        t.includes('sainik') ||
-        t.includes('simultala')
-      );
-    }
+    if (filter === 'unlocked') return isBatchUnlocked(batch);
+    if (filter === 'locked') return !isBatchUnlocked(batch);
+    if (filter === 'free') return Boolean(batch.isFree ?? Number(batch.price) === 0);
     return true;
   };
 
   const filteredBatches = batches.filter(
     (b) =>
       b.name.toLowerCase().includes(searchQuery.toLowerCase().trim()) &&
-      matchesCategory(b, categoryFilter)
+      matchesAccessFilter(b, accessFilter)
   );
 
   const displayedBatches = filteredBatches.slice(0, visibleBatchCount);
@@ -1184,10 +1112,10 @@ export function App() {
         <div className="hd-sub-hero">
           <div className="hd-sub-pulse" />
           <div className="hd-sub-pulse p2" />
-          <img src={LOGO_URL} alt="hrrydoc" />
+          <img src={LOGO_URL} alt="Appx Hrry" />
         </div>
 
-        <h3>Join hrrydoc Telegram</h3>
+        <h3>Join Appx Hrry Telegram</h3>
         <p>
           Get instant updates for all Live Classes, Recorded Lectures, Free Batches &amp; Board PDF Notes.
         </p>
@@ -1266,13 +1194,36 @@ export function App() {
     );
   }
 
-  if (!hasCustomToken) {
+  if (deepLinkLoading && !selectedApp) {
+    return (
+      <div className="min-h-dvh w-full bg-[#07090e] flex items-center justify-center">
+        <div className="inline-flex items-center gap-2.5 text-slate-200 font-semibold text-[14px]">
+          <Loader2 className="w-5 h-5 animate-spin text-orange-400" />
+          <span>Opening login screen...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!selectedApp) {
+    return (
+      <AppSelectorModal
+        logoUrl={LOGO_URL}
+        onSelectApp={handleSelectApp}
+      />
+    );
+  }
+
+  if (!hasCustomToken && selectedApp.id !== 'eduteria' && selectedApp.id !== 'futurekul') {
     return (
       <DishaLoginGateModal
         logoUrl={LOGO_URL}
+        selectedApp={selectedApp}
+        onChangeApp={handleChangeApp}
         onLoggedIn={() => {
+          setGuestMode(false);
           setHasCustomToken(true);
-          showToast('Logged in to Disha Classes!');
+          showToast(`Logged in to ${selectedApp.name}!`);
         }}
       />
     );
@@ -1295,7 +1246,7 @@ export function App() {
     const playlistSource: LectureItem[] =
       lectures.some((l) => l.id === activeVideo.lectureId)
         ? lectures
-        : [...liveNowList, ...upcomingLiveList, ...recentLiveList];
+        : [...liveNowList, ...recentLiveList];
 
     return (
       <VideoPlayerView
@@ -1343,30 +1294,15 @@ export function App() {
             });
           }
         }}
-        downloadTask={activeDownloadTasks[activeVideo.lectureId] || null}
-        onDownloadVideo={(q) =>
-          handleDownloadLecture(
-            activeVideo.batchId,
-            activeVideo.batchName,
-            activeVideo.subjectName,
-            activeVideo.chapterId,
-            {
-              id: activeVideo.lectureId,
-              title: activeVideo.title,
-              chapterId: activeVideo.chapterId,
-              resolvedBatchId: activeVideo.batchId,
-              streamUrl: activeVideo.streamUrl,
-              videoId: activeVideo.videoId,
-            },
-            q
-          )
-        }
       />
     );
   }
 
   const renderBatchCard = (batch: BatchItem) => {
-    const isEnrolled = wishlistIds.includes(batch.id);
+    const isSaved = wishlistIds.includes(batch.id);
+    const enrolled = Boolean(batch.isEnrolled);
+    const isFree = Boolean(batch.isFree ?? Number(batch.price) === 0);
+    const unlocked = isBatchUnlocked(batch);
     const langBadge = getBatchLanguageBadge(batch.name);
     const endStr = formatReadableDate(batch.endDate, '30 May 2027');
 
@@ -1382,12 +1318,27 @@ export function App() {
               (e.target as HTMLImageElement).src = FALLBACK_IMAGE;
             }}
           />
-          <span className="hd-chip hd-chip-free">FREE • {langBadge}</span>
+          {enrolled ? (
+            <span className="hd-chip hd-chip-enrolled">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Unlocked</span>
+            </span>
+          ) : isFree ? (
+            <span className="hd-chip hd-chip-free">
+              <Unlock className="w-3.5 h-3.5" />
+              <span>Free</span>
+            </span>
+          ) : (
+            <span className="hd-chip hd-chip-locked">
+              <Lock className="w-3.5 h-3.5" />
+              <span>Locked</span>
+            </span>
+          )}
           <button
             type="button"
             onClick={(e) => toggleWishlist(batch.id, e)}
-            aria-label={isEnrolled ? 'Remove from My Batches' : 'Add to My Batches'}
-            className={`hd-heart ${isEnrolled ? 'on' : ''}`}
+            aria-label={isSaved ? 'Remove from My Batches' : 'Add to My Batches'}
+            className={`hd-heart ${isSaved ? 'on' : ''}`}
           >
             <Heart className="w-4 h-4" />
           </button>
@@ -1399,11 +1350,19 @@ export function App() {
 
         <div className="hd-card-foot">
           <div className="hd-card-valid">
-            <Calendar className="w-4 h-4 shrink-0 text-[#3338c9]" />
-            <span>Valid till {endStr}</span>
+            <Calendar className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+            <span>
+              {endStr}
+              {' · '}
+              {langBadge}
+            </span>
           </div>
-          <button type="button" onClick={() => openBatch(batch)} className="hd-view">
-            Study
+          <button
+            type="button"
+            onClick={() => openBatch(batch)}
+            className={unlocked ? 'hd-view' : 'hd-view hd-ghost'}
+          >
+            {unlocked ? 'Open' : 'Preview'}
           </button>
         </div>
       </article>
@@ -1413,7 +1372,7 @@ export function App() {
   const isTopTab =
     view.type === 'study_dashboard' ||
     view.type === 'home' ||
-    view.type === 'download';
+    view.type === 'testseries';
 
   const headerTitle =
     view.type === 'subjects'
@@ -1422,45 +1381,51 @@ export function App() {
       ? view.subject.name
       : view.type === 'lectures'
       ? view.chapter.name
-      : view.type === 'live'
-      ? 'Live Classes'
-      : view.type === 'wishlist'
-      ? 'My Batches'
-      : view.type === 'contact'
-      ? 'Contact & Support'
-      : 'hrrydoc';
+      : view.type === 'testseries'
+      ? 'Tests'
+      : activeAppName;
 
-  const activeNavKey =
-    view.type === 'study_dashboard' || view.type === 'live' || view.type === 'wishlist' || view.type === 'contact'
-      ? 'home'
-      : view.type === 'download'
-      ? 'download'
-      : 'batches';
-
-  const activeTasksList = Object.values(activeDownloadTasks);
+  const activeNavKey = view.type === 'testseries' ? 'tests' : 'home';
 
   return (
     <div className="hd-app">
-      {/* Top Sticky App Bar */}
+      {/* Top Sticky Dark Obsidian App Bar */}
       <header className="hd-bar">
         {isTopTab ? (
-          <button
-            type="button"
-            onClick={() => setView({ type: 'study_dashboard' })}
-            className="hd-bar-brand"
-          >
-            <img
-              src={LOGO_URL}
-              alt="hrrydoc"
-              onError={(e) => {
-                (e.target as HTMLImageElement).src = FALLBACK_IMAGE;
-              }}
-            />
-            <span data-gb-brand="1">hrrydoc</span>
-          </button>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={handleChangeApp}
+              aria-label="Back to All Apps"
+              title="Back to All Apps"
+              className="w-9 h-9 rounded-xl bg-white/[0.06] hover:bg-orange-500/15 border border-white/10 hover:border-orange-400/40 text-slate-200 hover:text-amber-300 flex items-center justify-center shrink-0 transition-colors cursor-pointer active:scale-95"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setView({ type: 'study_dashboard' })}
+              className="flex items-center gap-2 min-w-0"
+            >
+              <img
+                src={LOGO_URL}
+                alt="Appx Hrry"
+                className="w-8 h-8 rounded-lg object-cover border border-orange-400/45 shrink-0 hidden sm:block"
+                onError={(e) => {
+                  (e.target as HTMLImageElement).style.display = 'none';
+                }}
+              />
+              <span
+                data-gb-brand="1"
+                className="font-display text-[16px] font-extrabold text-white truncate tracking-wide"
+              >
+                {activeAppName}
+              </span>
+            </button>
+          </div>
         ) : (
           <button type="button" onClick={handleBack} className="hd-bar-back">
-            <ArrowLeft className="w-5 h-5 shrink-0" />
+            <ArrowLeft className="w-5 h-5 shrink-0 text-orange-400" />
             <span className="hd-bar-title">{headerTitle}</span>
           </button>
         )}
@@ -1469,29 +1434,14 @@ export function App() {
           <button
             type="button"
             onClick={() => {
-              setView({ type: 'live' });
-              loadLiveClasses('all', false);
-            }}
-            aria-label="Live Classes"
-            className="hd-ibtn"
-          >
-            <Radio className="w-5 h-5" />
-            {liveNowList.length > 0 && (
-              <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-rose-500 ring-2 ring-[#2428a8]" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
               setSubLockSeconds(0);
               setSubClosing(false);
               setShowSubPopup(true);
             }}
-            aria-label="Join Telegram Channel"
+            aria-label="Updates"
             className="hd-ibtn"
           >
-            <Bell className="w-5 h-5" />
+            <Bell className="w-4 h-4" />
           </button>
 
           <button
@@ -1510,159 +1460,109 @@ export function App() {
                 (e.target as HTMLImageElement).src = FALLBACK_IMAGE;
               }}
             />
-            <span className="hd-dot" />
           </button>
         </div>
       </header>
 
       {/* =================================================================
-          1. HOME / STUDY DASHBOARD
+          1. HOME — ALL COURSES DIRECTLY ON HOME (Clean White UI)
          ================================================================= */}
       {view.type === 'study_dashboard' && (
-        <main className="hd-page">
-          <h2 className="hd-hello">
-            Hello <b>{studentName}</b>
-          </h2>
+        <main className="hd-page !pt-3 space-y-3">
 
-          {/* 3:1 Hero Banner */}
-          <div onClick={() => setView({ type: 'home' })} className="hd-banner">
-            <img
-              src="/assets/aistudio/hrry-banner_f6935686.jpg"
-              alt="hrrydoc"
-            />
-          </div>
-
-          {/* 3-Column Action Tiles */}
-          <div className="hd-tiles">
-            <button
-              type="button"
-              onClick={() => setView({ type: 'home' })}
-              className="hd-tile"
-            >
-              <div className="hd-tile-ic bg-[#ecebff] text-[#3338c9]">
-                <GraduationCap className="w-6 h-6" />
-              </div>
-              <span className="hd-tile-lb">All Batches</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setView({ type: 'live' });
-                loadLiveClasses('all', false);
+          {/* All Courses Search & Filters directly on Home */}
+          <div className="hd-search !mb-0">
+            <Search className="w-4 h-4 shrink-0" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setVisibleBatchCount(24);
               }}
-              className="hd-tile"
-            >
-              <div className="hd-tile-ic bg-[#ffe8ec] text-[#e11d48]">
-                <Radio className="w-6 h-6" />
-              </div>
-              <span className="hd-tile-lb">Live Classes</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setView({ type: 'wishlist' })}
-              className="hd-tile"
-            >
-              <div className="hd-tile-ic bg-[#e8faef] text-[#16a34a]">
-                <BookMarked className="w-6 h-6" />
-              </div>
-              <span className="hd-tile-lb">My Batches</span>
-            </button>
+              placeholder="Search courses..."
+            />
+            {searchQuery && (
+              <button type="button" onClick={() => setSearchQuery('')} aria-label="Clear search">
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
 
-          {/* Live / Upcoming Strip */}
-          {(liveNowList.length > 0 || upcomingLiveList.length > 0) && (
-            <>
-              <div className="hd-sec">
-                <h3>Live &amp; Upcoming</h3>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setView({ type: 'live' });
-                    loadLiveClasses('all', false);
-                  }}
-                >
-                  Schedule →
-                </button>
-              </div>
-              <div className="hd-list">
-                {[...liveNowList, ...upcomingLiveList].slice(0, 3).map((ev, idx) => {
-                  const { timeLabel, dateLabel } = getFormattedClassSchedule(ev);
-                  const batchObj: BatchItem = {
-                    id: ev.batchId,
-                    name: ev.batchName,
-                    thumbnail: ev.thumbnail || FALLBACK_IMAGE,
-                  };
-                  return (
-                    <button
-                      type="button"
-                      key={`dash-ev-${ev.id}-${idx}`}
-                      onClick={() =>
-                        handlePlayLecture(
-                          batchObj,
-                          ev.subjectName || 'Live Class',
-                          ev.chapterId || '',
-                          ev
-                        )
-                      }
-                      className="hd-row"
-                    >
-                      <div className="hd-row-ic">
-                        <Radio className={`w-6 h-6 ${ev.isLive ? 'text-rose-600' : ''}`} />
-                      </div>
-                      <div className="hd-row-tx">
-                        <div className="hd-row-title">{ev.title}</div>
-                        <div className="hd-row-meta">
-                          <span>{ev.isLive ? 'LIVE NOW' : timeLabel}</span>
-                          <span>•</span>
-                          <span>{dateLabel}</span>
-                        </div>
-                      </div>
-                      <ChevronRight className="w-5 h-5 hd-row-go" />
-                    </button>
-                  );
-                })}
-              </div>
-            </>
-          )}
-
-          {/* Batches Preview Section */}
-          <div className="hd-sec">
-            <h3>{wishlistedBatches.length > 0 ? 'My Enrolled Batches' : 'Popular Batches'}</h3>
-            <button type="button" onClick={() => setView({ type: 'home' })}>
-              View All ({batches.length})
-            </button>
+          <div className="hd-tabs !mb-0">
+            {(
+              [
+                { id: 'all', label: `All (${batches.length})` },
+                { id: 'unlocked', label: `Unlocked (${unlockedCount})` },
+                { id: 'locked', label: `Locked (${lockedCount})` },
+                { id: 'free', label: `Free (${freeCount})` },
+              ] as { id: AccessFilter; label: string }[]
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  setAccessFilter(t.id);
+                  setVisibleBatchCount(24);
+                }}
+                className={accessFilter === t.id ? 'on' : ''}
+              >
+                {t.label}
+              </button>
+            ))}
           </div>
 
           {loadingBatches ? (
-            <div className="hd-skel-wrap">
-              {[1, 2, 3].map((n) => (
+            <div className="hd-cards">
+              {[1, 2, 3, 4, 5, 6].map((n) => (
                 <div key={n} className="hd-card space-y-3">
                   <div className="hd-skel aspect-video w-full" />
-                  <div className="hd-skel h-5 w-3/4" />
-                  <div className="hd-skel h-10 w-full" />
+                  <div className="hd-skel h-4 w-4/5" />
+                  <div className="hd-skel h-9 w-full" />
                 </div>
               ))}
             </div>
-          ) : homePreviewBatches.length === 0 ? (
+          ) : filteredBatches.length === 0 ? (
             <div className="hd-empty">
-              <p>No batches loaded yet.</p>
-              <button type="button" onClick={() => loadBatches(false)} className="hd-btn">
-                Reload Batches
-              </button>
+              <p>No courses matched your filter.</p>
+              <div className="flex items-center justify-center gap-2.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setAccessFilter('all');
+                  }}
+                  className="hd-btn hd-ghost"
+                >
+                  Show All Courses
+                </button>
+              </div>
             </div>
           ) : (
-            <div className="hd-cards">
-              {homePreviewBatches.map((b) => renderBatchCard(b))}
-            </div>
+            <>
+              <div className="hd-cards">
+                {displayedBatches.map((b) => renderBatchCard(b))}
+              </div>
+
+              {visibleBatchCount < filteredBatches.length && (
+                <div className="pt-2 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleBatchCount((c) => c + 18)}
+                    className="hd-btn w-full sm:w-auto sm:min-w-[220px]"
+                  >
+                    Load More Courses ({filteredBatches.length - visibleBatchCount} left)
+                  </button>
+                </div>
+              )}
+            </>
           )}
 
           <div className="hd-foot">
-            <img src={LOGO_URL} alt="hrrydoc" />
+            <img src={LOGO_URL} alt="Appx Hrry" />
             <div>
-              <b data-gb-brand="1">hrrydoc</b>
-              <span>Learn • Practice • Succeed</span>
+              <b data-gb-brand="1">Appx Hrry</b>
+              <span>All Study Apps · Watch &amp; Notes</span>
             </div>
           </div>
         </main>
@@ -1695,20 +1595,19 @@ export function App() {
             {(
               [
                 { id: 'all', label: `All (${batches.length})` },
-                { id: '12th', label: '12th' },
-                { id: '11th', label: '11th' },
-                { id: 'crash', label: 'Crash' },
-                { id: 'foundation', label: '9th & 10th' },
-              ] as { id: CategoryFilter; label: string }[]
+                { id: 'unlocked', label: `Unlocked (${unlockedCount})` },
+                { id: 'locked', label: `Locked (${lockedCount})` },
+                { id: 'free', label: `Free (${freeCount})` },
+              ] as { id: AccessFilter; label: string }[]
             ).map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => {
-                  setCategoryFilter(t.id);
-                  setVisibleBatchCount(25);
+                  setAccessFilter(t.id);
+                  setVisibleBatchCount(24);
                 }}
-                className={categoryFilter === t.id ? 'on' : ''}
+                className={accessFilter === t.id ? 'on' : ''}
               >
                 {t.label}
               </button>
@@ -1716,28 +1615,30 @@ export function App() {
           </div>
 
           {loadingBatches ? (
-            <div className="hd-skel-wrap">
-              {[1, 2, 3, 4].map((n) => (
+            <div className="hd-cards">
+              {[1, 2, 3, 4, 5, 6].map((n) => (
                 <div key={n} className="hd-card space-y-3">
                   <div className="hd-skel aspect-video w-full" />
-                  <div className="hd-skel h-5 w-4/5" />
-                  <div className="hd-skel h-10 w-full" />
+                  <div className="hd-skel h-4 w-4/5" />
+                  <div className="hd-skel h-9 w-full" />
                 </div>
               ))}
             </div>
           ) : filteredBatches.length === 0 ? (
             <div className="hd-empty">
-              <p>No batches matched your search.</p>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setCategoryFilter('all');
-                }}
-                className="hd-btn"
-              >
-                Show All Batches
-              </button>
+              <p>No batches matched your filter.</p>
+              <div className="flex items-center justify-center gap-2.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setAccessFilter('all');
+                  }}
+                  className="hd-btn hd-ghost"
+                >
+                  Show All Batches
+                </button>
+              </div>
             </div>
           ) : (
             <>
@@ -1760,10 +1661,10 @@ export function App() {
           )}
 
           <div className="hd-foot">
-            <img src={LOGO_URL} alt="hrrydoc" />
+            <img src={LOGO_URL} alt="Appx Hrry" />
             <div>
-              <b data-gb-brand="1">hrrydoc</b>
-              <span>All Free Batches • Bihar &amp; CBSE</span>
+              <b data-gb-brand="1">Appx Hrry</b>
+              <span>{activeAppName} · All Available Batches</span>
             </div>
           </div>
         </main>
@@ -1808,7 +1709,7 @@ export function App() {
           {subjectTab === 'live' ? (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-extrabold text-[#1f1f2b]">
+                <h3 className="text-sm font-extrabold text-white">
                   Batch Live &amp; Schedule
                 </h3>
                 <button
@@ -1827,13 +1728,13 @@ export function App() {
                     <div key={n} className="hd-skel h-20 w-full" />
                   ))}
                 </div>
-              ) : liveNowList.length + upcomingLiveList.length + recentLiveList.length === 0 ? (
+              ) : liveNowList.length + recentLiveList.length === 0 ? (
                 <div className="hd-empty">
                   <p>No live classes found for this batch right now.</p>
                 </div>
               ) : (
                 <div className="hd-list">
-                  {[...liveNowList, ...upcomingLiveList, ...recentLiveList].map((lec, idx) => {
+                  {[...liveNowList, ...recentLiveList].map((lec, idx) => {
                     const { timeLabel, dateLabel } = getFormattedClassSchedule(lec);
                     return (
                       <div key={`batch-live-${lec.id}-${idx}`} className="hd-lec">
@@ -1902,23 +1803,31 @@ export function App() {
               )}
             </div>
           ) : subjectTab === 'overview' ? (
-            <div className="hd-list p-4 space-y-3">
+            <div className="hd-list p-5 space-y-3">
               <div>
-                <p className="text-[11px] font-bold uppercase tracking-wider text-[#7b7b88]">
-                  Batch Title
+                <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                  Course Title
                 </p>
-                <p className="text-base font-bold text-[#1f1f2b] mt-0.5">{view.batch.name}</p>
+                <p className="font-display text-base font-bold text-white mt-0.5">{view.batch.name}</p>
               </div>
-              <div className="pt-2 border-t border-[#e4e0db]">
-                <p className="text-[11px] font-bold uppercase tracking-wider text-[#7b7b88]">
+              <div className="pt-2 border-t border-white/10">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
                   Validity &amp; Access
                 </p>
-                <p className="text-xs font-semibold text-[#2a2a35] mt-1">
+                <p className="text-xs font-semibold text-slate-300 mt-1">
                   Starts {formatReadableDate(view.batch.startDate, '15 Apr 2026')} • Valid till{' '}
                   {formatReadableDate(view.batch.endDate, '30 May 2027')}
                 </p>
-                <p className="text-xs text-[#16a34a] font-bold mt-1">
-                  100% Free For Students • Unlocked by hrrydoc
+                <p
+                  className={`text-xs font-bold mt-1 ${
+                    isBatchUnlocked(view.batch) ? 'text-emerald-400' : 'text-slate-400'
+                  }`}
+                >
+                  {view.batch.isEnrolled
+                    ? 'Enrolled · Unlocked for your account'
+                    : Boolean(view.batch.isFree ?? Number(view.batch.price) === 0)
+                    ? 'Free Course · Open Access'
+                    : 'Locked · Sign in with an enrolled account to unlock'}
                 </p>
               </div>
               <button
@@ -1949,7 +1858,29 @@ export function App() {
                   </div>
                 ) : subjects.length === 0 ? (
                   <div className="hd-empty">
-                    <p>No subjects found in this batch.</p>
+                    {!isBatchUnlocked(view.batch) || subjectsAuthReason ? (
+                      <>
+                        <Lock className="w-7 h-7 text-orange-400" />
+                        <p>
+                          {subjectsAuthReason ||
+                            `This batch is locked. Sign in with an enrolled ${activeAppName} account to unlock all subjects, lectures, and notes.`}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLoginPromptMsg(
+                              subjectsAuthReason || `Sign in to unlock "${view.batch.name}".`
+                            );
+                            setShowLoginPrompt(true);
+                          }}
+                          className="hd-btn"
+                        >
+                          Sign In to Unlock
+                        </button>
+                      </>
+                    ) : (
+                      <p>No subjects found in this batch.</p>
+                    )}
                   </div>
                 ) : (
                   <div className="hd-list">
@@ -1964,7 +1895,15 @@ export function App() {
                         <div className="hd-row-tx">
                           <div className="hd-row-title">{sub.name}</div>
                           <div className="hd-row-meta">
-                            <span>Tap to view chapters</span>
+                            {(sub.videosCount || 0) > 0 || (sub.pdfsCount || 0) > 0 ? (
+                              <>
+                                {(sub.videosCount || 0) > 0 && <span>{sub.videosCount} Videos</span>}
+                                {(sub.videosCount || 0) > 0 && (sub.pdfsCount || 0) > 0 && <span>•</span>}
+                                {(sub.pdfsCount || 0) > 0 && <span>{sub.pdfsCount} Notes</span>}
+                              </>
+                            ) : (
+                              <span>Tap to view chapters</span>
+                            )}
                           </div>
                         </div>
                         <ChevronRight className="w-5 h-5 hd-row-go" />
@@ -2001,9 +1940,15 @@ export function App() {
                         <div className="hd-row-tx">
                           <div className="hd-row-title">{ch.name}</div>
                           <div className="hd-row-meta">
-                            <span>{ch.videosCount || 0} Videos</span>
-                            <span>•</span>
-                            <span>{ch.pdfsCount || 0} Notes</span>
+                            {(ch.videosCount || 0) > 0 || (ch.pdfsCount || 0) > 0 ? (
+                              <>
+                                {(ch.videosCount || 0) > 0 && <span>{ch.videosCount} Videos</span>}
+                                {(ch.videosCount || 0) > 0 && (ch.pdfsCount || 0) > 0 && <span>•</span>}
+                                {(ch.pdfsCount || 0) > 0 && <span>{ch.pdfsCount} Notes</span>}
+                              </>
+                            ) : (
+                              <span>Tap to open</span>
+                            )}
                           </div>
                         </div>
                         <ChevronRight className="w-5 h-5 hd-row-go" />
@@ -2035,7 +1980,7 @@ export function App() {
                     )}
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 mb-3 flex-wrap">
+                  <div className="mb-3">
                     <div className="hd-tabs !mb-0">
                       <button
                         type="button"
@@ -2058,24 +2003,6 @@ export function App() {
                       >
                         Notes ({pdfs.length})
                       </button>
-                    </div>
-
-                    <div className="flex items-center gap-1 rounded-xl border border-[#e4e0db] bg-white px-2 py-1 text-[11px] font-bold">
-                      <span className="text-[#7b7b88] pr-1">MP4:</span>
-                      {(['360p', '480p', '720p'] as const).map((q) => (
-                        <button
-                          key={q}
-                          type="button"
-                          onClick={() => setDownloadQuality(q)}
-                          className={`px-2 py-1 rounded-lg ${
-                            downloadQuality === q
-                              ? '!bg-[#3338c9] !text-white'
-                              : 'text-[#7b7b88]'
-                          }`}
-                        >
-                          {q}
-                        </button>
-                      ))}
                     </div>
                   </div>
 
@@ -2118,9 +2045,15 @@ export function App() {
                               <div className="hd-row-tx">
                                 <div className="hd-row-title">{sf.title}</div>
                                 <div className="hd-row-meta">
-                                  <span>{sf.videosCount || 0} Videos</span>
-                                  <span>•</span>
-                                  <span>{sf.pdfsCount || 0} Notes</span>
+                                  {(sf.videosCount || 0) > 0 || (sf.pdfsCount || 0) > 0 ? (
+                                    <>
+                                      {(sf.videosCount || 0) > 0 && <span>{sf.videosCount} Videos</span>}
+                                      {(sf.videosCount || 0) > 0 && (sf.pdfsCount || 0) > 0 && <span>•</span>}
+                                      {(sf.pdfsCount || 0) > 0 && <span>{sf.pdfsCount} Notes</span>}
+                                    </>
+                                  ) : (
+                                    <span>Tap to open</span>
+                                  )}
                                 </div>
                               </div>
                               <ChevronRight className="w-5 h-5 hd-row-go" />
@@ -2136,12 +2069,6 @@ export function App() {
                             {filteredLectures.map((lec) => {
                               const effectiveChapterId = lec.chapterId || view.chapter.id;
                               const effectiveBatchId = lec.resolvedBatchId || view.batch.id;
-                              const dlTask = activeDownloadTasks[lec.id];
-                              const isBusy =
-                                dlTask &&
-                                (dlTask.status === 'preparing' ||
-                                  dlTask.status === 'downloading' ||
-                                  dlTask.status === 'converting');
                               return (
                                 <div key={lec.id} className="hd-lec">
                                   <div
@@ -2201,7 +2128,8 @@ export function App() {
                                         }
                                         className="hd-view"
                                       >
-                                        Watch
+                                        <Play className="w-3.5 h-3.5 fill-current" />
+                                        <span>Watch</span>
                                       </button>
 
                                       {(lec.hasPdf || lec.pdfUrl) && (
@@ -2214,39 +2142,17 @@ export function App() {
                                               subjectName: view.subject.name,
                                               chapterId: effectiveChapterId,
                                               lectureId: lec.id,
-                                              title: `${lec.title} (PDF Notes)`,
+                                              title: `${lec.title} (Notes)`,
                                               rawPdfUrl: lec.pdfUrl,
                                               pdfKey: lec.pdfKey,
                                             })
                                           }
                                           className="hd-view hd-ghost"
                                         >
-                                          Notes
+                                          <FileText className="w-3.5 h-3.5" />
+                                          <span>Notes</span>
                                         </button>
                                       )}
-
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handleDownloadLecture(
-                                            effectiveBatchId,
-                                            view.batch.name,
-                                            view.subject.name,
-                                            effectiveChapterId,
-                                            lec
-                                          )
-                                        }
-                                        className="hd-view hd-ghost"
-                                      >
-                                        <Download className="w-3.5 h-3.5" />
-                                        <span>
-                                          {isBusy
-                                            ? `${dlTask.progress}%`
-                                            : dlTask?.status === 'ready'
-                                            ? 'MP4 Ready'
-                                            : 'MP4'}
-                                        </span>
-                                      </button>
                                     </div>
                                   </div>
                                 </div>
@@ -2255,20 +2161,13 @@ export function App() {
                           </div>
                         )}
 
-                      {/* PDFs */}
+                      {/* PDFs — View Notes Only (No Download Button) */}
                       {(lectureTab === 'all' || lectureTab === 'pdfs') &&
                         filteredPdfs.length > 0 && (
                           <div className="hd-list">
                             {filteredPdfs.map((pdf) => {
                               const effectiveChapterId = pdf.chapterId || view.chapter.id;
                               const effectiveBatchId = pdf.resolvedBatchId || view.batch.id;
-                              const newTabUrl = buildOpenPdfNewTabUrl(
-                                effectiveBatchId,
-                                pdf.id,
-                                effectiveChapterId,
-                                pdf.pdfUrl,
-                                pdf.pdfKey
-                              );
                               return (
                                 <div key={pdf.id} className="hd-dl">
                                   <div className="hd-row-ic">
@@ -2276,7 +2175,7 @@ export function App() {
                                   </div>
                                   <div className="hd-row-tx">
                                     <div className="hd-row-title">{pdf.title}</div>
-                                    <div className="hd-row-meta">PDF Notes</div>
+                                    <div className="hd-row-meta">Class Notes</div>
                                   </div>
                                   <button
                                     type="button"
@@ -2294,17 +2193,8 @@ export function App() {
                                     }
                                     className="hd-view"
                                   >
-                                    Open
+                                    Notes
                                   </button>
-                                  <a
-                                    href={newTabUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    aria-label="Download PDF"
-                                    className="hd-view hd-ghost !px-2.5"
-                                  >
-                                    <Download className="w-4 h-4" />
-                                  </a>
                                 </div>
                               );
                             })}
@@ -2338,7 +2228,6 @@ export function App() {
                 [
                   { id: 'all', label: 'All' },
                   { id: 'live', label: `Live (${liveNowList.length})` },
-                  { id: 'upcoming', label: `Upcoming (${upcomingLiveList.length})` },
                   { id: 'recent', label: `Recorded (${recentLiveList.length})` },
                 ] as const
               ).map((t) => (
@@ -2443,82 +2332,6 @@ export function App() {
                   </>
                 )}
 
-              {(liveSectionFilter === 'all' || liveSectionFilter === 'upcoming') && (
-                <>
-                  <div className="hd-sec !mt-2">
-                    <h3>Upcoming Classes ({upcomingLiveList.length})</h3>
-                  </div>
-                  {upcomingLiveList.length === 0 ? (
-                    <div className="hd-empty">
-                      <Clock className="w-6 h-6 text-[#3338c9]" />
-                      <p>No upcoming live classes scheduled right now.</p>
-                    </div>
-                  ) : (
-                    <div className="hd-list">
-                      {upcomingLiveList.map((lec, idx) => {
-                        const batchObj: BatchItem = {
-                          id: lec.batchId,
-                          name: lec.batchName,
-                          thumbnail: lec.thumbnail || FALLBACK_IMAGE,
-                        };
-                        const { timeLabel, dateLabel } = getFormattedClassSchedule(lec);
-                        return (
-                          <div key={`up-${lec.id}-${idx}`} className="hd-lec">
-                            <div
-                              onClick={() =>
-                                handlePlayLecture(
-                                  batchObj,
-                                  lec.subjectName || 'Live Classroom',
-                                  lec.chapterId || '',
-                                  lec
-                                )
-                              }
-                              className="hd-thumb"
-                            >
-                              <img
-                                src={lec.thumbnail || FALLBACK_IMAGE}
-                                alt={lec.title}
-                                onError={(e) => {
-                                  (e.target as HTMLImageElement).src = FALLBACK_IMAGE;
-                                }}
-                              />
-                              <div className="hd-thumb-play">
-                                <Play className="w-4 h-4 fill-current ml-0.5" />
-                              </div>
-                              <em>{timeLabel}</em>
-                            </div>
-                            <div className="hd-lec-tx">
-                              <h4>{lec.title}</h4>
-                              <div className="hd-row-meta">
-                                <span>{lec.batchName}</span>
-                                <span>•</span>
-                                <span>{dateLabel}</span>
-                              </div>
-                              <div className="hd-lec-act">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handlePlayLecture(
-                                      batchObj,
-                                      lec.subjectName || 'Live Classroom',
-                                      lec.chapterId || '',
-                                      lec
-                                    )
-                                  }
-                                  className="hd-view"
-                                >
-                                  Open
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </>
-              )}
-
               {(liveSectionFilter === 'all' || liveSectionFilter === 'recent') &&
                 recentLiveList.length > 0 && (
                   <>
@@ -2580,22 +2393,6 @@ export function App() {
                                 >
                                   Watch
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleDownloadLecture(
-                                      lec.resolvedBatchId || lec.batchId,
-                                      lec.batchName,
-                                      lec.subjectName || 'Live Classroom',
-                                      lec.chapterId || '',
-                                      lec
-                                    )
-                                  }
-                                  className="hd-view hd-ghost"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>MP4</span>
-                                </button>
                               </div>
                             </div>
                           </div>
@@ -2616,7 +2413,7 @@ export function App() {
         <main className="hd-page">
           {wishlistedBatches.length === 0 ? (
             <div className="hd-empty">
-              <BookMarked className="w-8 h-8 text-[#3338c9]" />
+              <BookMarked className="w-8 h-8 text-orange-400" />
               <p>You haven&apos;t added any batches yet. Tap the heart on any batch card to save it here.</p>
               <button type="button" onClick={() => setView({ type: 'home' })} className="hd-btn">
                 Explore Batches
@@ -2635,88 +2432,6 @@ export function App() {
          ================================================================= */}
       {view.type === 'download' && (
         <main className="hd-page space-y-4">
-          {/* Active MP4 Tasks */}
-          {activeTasksList.length > 0 && (
-            <div>
-              <div className="hd-sec !mt-0">
-                <h3>MP4 Downloads ({activeTasksList.length})</h3>
-              </div>
-              <div className="hd-list">
-                {activeTasksList.map((task) => {
-                  const isWorking =
-                    task.status === 'preparing' ||
-                    task.status === 'downloading' ||
-                    task.status === 'converting';
-                  return (
-                    <div key={`task-${task.lectureId}`} className="hd-dl">
-                      <div className="hd-row-ic">
-                        <Download className="w-6 h-6" />
-                      </div>
-                      <div className="hd-row-tx">
-                        <div className="hd-row-title">{task.title}</div>
-                        <div className="hd-row-meta">
-                          <span>{task.quality}</span>
-                          <span>•</span>
-                          <span>
-                            {isWorking ? `${task.progress}%` : task.message}
-                          </span>
-                        </div>
-                      </div>
-                      {task.status === 'ready' && task.downloadUrl && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              triggerPreparedFileDownload(
-                                task.downloadUrl!,
-                                task.filename || task.title
-                              )
-                            }
-                            className="hd-view"
-                          >
-                            Save
-                          </button>
-                          {canUseNativeGalleryShare() && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleSaveTaskToGallery(
-                                  task.lectureId,
-                                  task.downloadUrl!,
-                                  task.filename || `${task.title}.mp4`,
-                                  task.title
-                                )
-                              }
-                              disabled={savingGalleryId === task.lectureId}
-                              className="hd-view hd-ghost"
-                            >
-                              Gallery
-                            </button>
-                          )}
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          isWorking
-                            ? handleCancelDownloadTask(task.lectureId)
-                            : setActiveDownloadTasks((prev) => {
-                                const next = { ...prev };
-                                delete next[task.lectureId];
-                                return next;
-                              })
-                        }
-                        aria-label="Remove download task"
-                        className="hd-del"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
 
           {/* Offline Saved PDFs (IndexedDB) */}
           {offlineItems.length > 0 && (
@@ -2794,7 +2509,7 @@ export function App() {
 
             {downloads.length === 0 ? (
               <div className="hd-empty">
-                <HistoryIcon className="w-8 h-8 text-[#3338c9]" />
+                <HistoryIcon className="w-8 h-8 text-orange-400" />
                 <p>No watched videos or opened PDFs yet.</p>
                 <button type="button" onClick={() => setView({ type: 'home' })} className="hd-btn">
                   Start Learning
@@ -2887,79 +2602,50 @@ export function App() {
       )}
 
       {/* =================================================================
-          7. CONTACT & COMMUNITY
+          8. UNIVERSAL TEST SERIES & CBT QUIZ RUNNER
          ================================================================= */}
-      {view.type === 'contact' && (
-        <main className="hd-page space-y-4">
-          <div className="hd-list p-5">
-            <div className="hd-sheet-head !mb-2">
-              <img src={LOGO_URL} alt="hrrydoc" />
-              <h3 data-gb-brand="1">hrrydoc</h3>
-              <p>Connect on our official Telegram channel for free batches, updates &amp; notes.</p>
-            </div>
-
-            <div className="space-y-2.5 mt-4">
-              <a
-                href={TELEGRAM_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="hd-btn w-full"
-              >
-                <Send className="w-4 h-4" />
-                <span>Join Telegram (@hrbseb10thallcorse)</span>
-                <ExternalLink className="w-4 h-4" />
-              </a>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthError(null);
-                  setShowAuthModal(true);
-                }}
-                className="hd-btn !bg-[#ecebff] !text-[#3338c9] w-full"
-              >
-                <BookOpen className="w-4 h-4" />
-                <span>Disha Account Settings</span>
-              </button>
-            </div>
-          </div>
-        </main>
+      {view.type === 'testseries' && (
+        <TestSeriesSection
+          appId={selectedApp.id}
+          appName={activeAppName}
+          onOpenPdf={(title, url) =>
+            setActivePdf({
+              title,
+              pdfUrl: url,
+              pdfKey: '',
+              batchName: activeAppName,
+              subjectName: 'Test Series',
+            })
+          }
+          onNotify={showToast}
+        />
       )}
 
       {/* =================================================================
-          FLOATING 3-ITEM BOTTOM NAVIGATION PILL
+          NATIVE ANDROID 2-TAB BOTTOM DOCK (HOME | TESTS)
          ================================================================= */}
-      <nav className="hd-nav" aria-label="Primary Navigation">
+      <nav className="ah-bottom-dock" aria-label="Primary Navigation">
         <button
           type="button"
           onClick={() => setView({ type: 'study_dashboard' })}
-          className={activeNavKey === 'home' ? 'on' : ''}
+          className={`ah-dock-btn ${activeNavKey === 'home' ? 'active' : ''}`}
         >
-          <Home className="w-5 h-5" />
+          <Home className="w-5 h-5" strokeWidth={1.8} />
           <span>Home</span>
         </button>
 
         <button
           type="button"
-          onClick={() => setView({ type: 'home' })}
-          className={activeNavKey === 'batches' ? 'on' : ''}
+          onClick={() => setView({ type: 'testseries' })}
+          className={`ah-dock-btn ${activeNavKey === 'tests' ? 'active' : ''}`}
         >
-          <GraduationCap className="w-5 h-5" />
-          <span>Batches</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setView({ type: 'download' })}
-          className={activeNavKey === 'download' ? 'on' : ''}
-        >
-          <Download className="w-5 h-5" />
-          <span>Downloads</span>
+          <ClipboardList className="w-5 h-5" strokeWidth={1.8} />
+          <span>Tests</span>
         </button>
       </nav>
 
       {/* =================================================================
-          ACCOUNT & DISHA SETTINGS SHEET MODAL
+          ACCOUNT & SETTINGS SHEET MODAL
          ================================================================= */}
       {showAuthModal && (
         <div
@@ -2977,13 +2663,15 @@ export function App() {
             </button>
 
             <div className="hd-sheet-head">
-              <img src={LOGO_URL} alt="hrrydoc" />
-              <h3 data-gb-brand="1">hrrydoc</h3>
-              <p>Manage your Disha account, quick links &amp; session</p>
+              <img src={LOGO_URL} alt="Appx Hrry" />
+              <h3 data-gb-brand="1">
+                APPX <span className="text-orange-400">HRRY</span>
+              </h3>
+              <p>Manage your {activeAppName} account, quick links &amp; session</p>
             </div>
 
             <div className="hd-ok mb-3">
-              <b>Active Disha Session</b>
+              <b>Active {activeAppName} Session</b>
               <code>
                 {savedCreds?.name || savedCreds?.mobile || `User ID: ${savedCreds?.userId || 'Connected'}`}
               </code>
@@ -3031,12 +2719,12 @@ export function App() {
                     required
                     value={passwordInput}
                     onChange={(e) => setPasswordInput(e.target.value)}
-                    placeholder="Enter Disha password"
+                    placeholder={`Enter ${activeAppName} password`}
                   />
                 </>
               ) : (
                 <>
-                  <label>Disha User ID</label>
+                  <label>{activeAppName} User ID</label>
                   <input
                     type="text"
                     required
@@ -3050,14 +2738,23 @@ export function App() {
                     required
                     value={tokenInput}
                     onChange={(e) => setTokenInput(e.target.value)}
-                    placeholder="Paste Disha JWT Token..."
+                    placeholder={`Paste ${activeAppName} JWT Token...`}
                     className="font-mono"
                   />
                 </>
               )}
 
               <button type="submit" disabled={authLoading} className="hd-btn">
-                {authLoading ? 'Syncing...' : 'Switch / Sync Disha Account'}
+                {authLoading ? 'Syncing...' : `Switch / Sync ${activeAppName} Account`}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleChangeApp}
+                className="hd-btn hd-ghost !mt-1 w-full"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>Change App ({activeAppName})</span>
               </button>
 
               <button
@@ -3079,15 +2776,38 @@ export function App() {
                 type="button"
                 onClick={() => {
                   setShowAuthModal(false);
-                  setView({ type: 'contact' });
+                  handleChangeApp();
                 }}
               >
-                <Mail className="w-4 h-4" />
-                <span>Contact</span>
+                <ArrowLeft className="w-4 h-4" />
+                <span>All Apps</span>
               </button>
             </div>
           </div>
         </div>
+      )}
+
+      {/* Dismissible Login Prompt Modal */}
+      {showLoginPrompt && selectedApp && (
+        <DishaLoginGateModal
+          logoUrl={LOGO_URL}
+          selectedApp={selectedApp}
+          allowDismiss
+          promptMessage={loginPromptMsg}
+          onDismiss={() => {
+            setShowLoginPrompt(false);
+            setLoginPromptMsg(null);
+          }}
+          onChangeApp={handleChangeApp}
+          onLoggedIn={() => {
+            setGuestMode(false);
+            setHasCustomToken(true);
+            setShowLoginPrompt(false);
+            setLoginPromptMsg(null);
+            showToast(`Unlocked your ${selectedApp.name} account!`);
+            loadBatches(false);
+          }}
+        />
       )}
 
       {/* =================================================================

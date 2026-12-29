@@ -3,7 +3,6 @@ import Hls from 'hls.js';
 import {
   ArrowLeft,
   CheckCircle2,
-  Download,
   FileText,
   Loader2,
   Lock,
@@ -21,7 +20,6 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { QualityOption, decryptXor28PdfBytes } from '../lib/dishaApi';
-import { saveOfflineDownload } from '../lib/storage';
 
 export interface PlayerLectureSummary {
   id: string;
@@ -50,8 +48,6 @@ interface VideoPlayerViewProps {
   onSelectLecture?: (lectureId: string) => void;
   onBack: () => void;
   onOpenPdf?: () => void;
-  onDownloadVideo?: (quality?: string) => void;
-  downloadTask?: { status: string; progress: number; message?: string } | null;
 }
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
@@ -81,7 +77,11 @@ function loadShakaPlayerScript(): Promise<any> {
 function encodeMpProxyUrl(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
-    if (!/(^|\.)(classx\.co\.in|cloud-front\.in|akamai\.net\.in|cloudfront\.net)$/i.test(u.hostname)) {
+    if (
+      !/(^|\.)(classx\.co\.in|appx\.co\.in|kaxa\.in|teachx\.in|cloud-front\.in|akamai\.net\.in|akamaihd\.net|cloudfront\.net|b-cdn\.net|videodelivery\.net|cloudflarestream\.com|hranker\.com|futurekul\.com)$/i.test(
+        u.hostname
+      )
+    ) {
       return rawUrl;
     }
     const b64 = btoa(unescape(encodeURIComponent(rawUrl)))
@@ -113,8 +113,6 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   onSelectLecture,
   onBack,
   onOpenPdf,
-  onDownloadVideo,
-  downloadTask,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const directVideoRef = useRef<HTMLVideoElement>(null);
@@ -123,7 +121,12 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   const hlsInstanceRef = useRef<Hls | null>(null);
   const shakaInstanceRef = useRef<any>(null);
   const dashFallbackTriggeredRef = useRef(false);
+  const triedUrlsRef = useRef<Set<string>>(new Set());
+  const directBypassRef = useRef<Set<string>>(new Set());
+  const nativeHlsTriedRef = useRef<Set<string>>(new Set());
   const lastTapRef = useRef<{ time: number; side: 'l' | 'r' | 'c' }>({ time: 0, side: 'c' });
+
+  const [forceEmbedFallback, setForceEmbedFallback] = useState(false);
 
   const effectiveEmbedUrl = embedUrl;
 
@@ -131,8 +134,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     effectiveEmbedUrl &&
       (effectiveEmbedUrl.includes('/api/disha-player') ||
         effectiveEmbedUrl.includes('/api/player-page-proxy') ||
-        effectiveEmbedUrl.includes('appx-play.classx.co.in') ||
-        effectiveEmbedUrl.includes('player.appx.co.in'))
+        forceEmbedFallback)
   );
 
   const [selectedUrl, setSelectedUrl] = useState<string>(streamUrl || qualities?.[0]?.url || '');
@@ -140,6 +142,10 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
   useEffect(() => {
     dashFallbackTriggeredRef.current = false;
+    triedUrlsRef.current = new Set();
+    directBypassRef.current = new Set();
+    nativeHlsTriedRef.current = new Set();
+    setForceEmbedFallback(false);
     const nextUrl = streamUrl || qualities?.[0]?.url || '';
     setSelectedUrl(nextUrl);
   }, [streamUrl, qualities, lectureId]);
@@ -183,6 +189,8 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   ]);
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(true);
+  const [streamError, setStreamError] = useState<string>('');
+  const [retrySeed, setRetrySeed] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [muted, setMuted] = useState(false);
@@ -262,6 +270,21 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     let cancelled = false;
     activeVideoElRef.current = videoEl;
     setBuffering(true);
+    setStreamError('');
+
+    const safePlay = () => {
+      videoEl.playbackRate = speedRef.current;
+      videoEl.play().catch((err: any) => {
+        if (cancelled) return;
+        if (err?.name === 'NotAllowedError') {
+          videoEl.muted = true;
+          setMuted(true);
+          videoEl.play().catch(() => {
+            if (!cancelled) setBuffering(false);
+          });
+        }
+      });
+    };
 
     if (hlsInstanceRef.current) {
       try {
@@ -281,6 +304,30 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       shakaInstanceRef.current = null;
     }
 
+    triedUrlsRef.current.add(selectedUrl);
+
+    const tryFallbackStream = () => {
+      if (cancelled) return;
+      // 1. Try another untested quality URL from the same lecture
+      const altQuality = (qualities || []).find(
+        (q) => q.url && !triedUrlsRef.current.has(q.url)
+      );
+      if (altQuality?.url) {
+        triedUrlsRef.current.add(altQuality.url);
+        setSelectedUrl(altQuality.url);
+        return;
+      }
+      // 2. Fall back to embedded iframe player if one exists for this lecture
+      if (effectiveEmbedUrl && !forceEmbedFallback) {
+        setBuffering(true);
+        setStreamError('');
+        setForceEmbedFallback(true);
+        return;
+      }
+      setBuffering(false);
+      setStreamError('Video stream load nahi ho paya. Network check karein ya Retry karein.');
+    };
+
     const trySameLectureHlsOption = () => {
       if (cancelled || dashFallbackTriggeredRef.current) return;
       dashFallbackTriggeredRef.current = true;
@@ -291,7 +338,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
         setSelectedUrl(ownHls.url);
         return;
       }
-      setBuffering(false);
+      tryFallbackStream();
     };
 
     const isDashStream = /\.mpd(?:\?|$)/i.test(selectedUrl);
@@ -397,64 +444,139 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
             // ignore
           }
 
-          videoEl.playbackRate = speedRef.current;
-          videoEl.play().catch(() => {});
+          safePlay();
         } catch {
           trySameLectureHlsOption();
         }
       })();
     } else if (isHlsStream && Hls.isSupported()) {
-      const playbackUrl = !selectedUrl.startsWith('/api/')
-        ? encodeMpProxyUrl(selectedUrl)
-        : selectedUrl;
+      const canUseDirectFallback = !selectedUrl.startsWith('/api/');
+      const proxiedUrl = canUseDirectFallback ? encodeMpProxyUrl(selectedUrl) : selectedUrl;
+      const useDirectNow = directBypassRef.current.has(selectedUrl);
+      const playbackUrl = useDirectNow ? selectedUrl : proxiedUrl;
 
-      const hls = new Hls({
-        enableWorker: false,
-        lowLatencyMode: false,
-        autoStartLoad: true,
-        maxBufferLength: 18,
-        maxMaxBufferLength: 45,
-      });
-      hlsInstanceRef.current = hls;
-      hls.loadSource(playbackUrl);
-      hls.attachMedia(videoEl);
-      hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
-        setBuffering(false);
-        if (data?.levels && data.levels.length > 0) {
-          const heights = Array.from(
-            new Set(
-              data.levels
-                .map((l) => l.height)
-                .filter((h): h is number => Boolean(h && h > 0))
-                .sort((a, b) => b - a)
-                .map((h) => `${h}p`)
-            )
-          );
-          if (heights.length > 0) {
-            setAvailableHlsQualities(['Auto', ...heights]);
+      let netRetries = 0;
+      let mediaRetries = 0;
+
+      const tryNativeHlsOrNext = () => {
+        if (cancelled) return;
+        // Try native <video> HLS on Android WebView/Safari before giving up
+        const canNative =
+          Boolean(videoEl.canPlayType('application/vnd.apple.mpegurl')) ||
+          Boolean(videoEl.canPlayType('application/x-mpegURL'));
+        if (canNative && !nativeHlsTriedRef.current.has(selectedUrl)) {
+          nativeHlsTriedRef.current.add(selectedUrl);
+          if (hlsInstanceRef.current) {
+            try {
+              hlsInstanceRef.current.destroy();
+            } catch {
+              // ignore
+            }
+            hlsInstanceRef.current = null;
           }
+          videoEl.src = useDirectNow ? selectedUrl : proxiedUrl;
+          videoEl.load();
+          safePlay();
+          return;
         }
-        videoEl.playbackRate = speedRef.current;
-        videoEl.play().catch(() => {});
-      });
-      hls.on(Hls.Events.FRAG_LOADED, () => setBuffering(false));
-      hls.on(Hls.Events.FRAG_BUFFERED, () => setBuffering(false));
-      hls.on(Hls.Events.ERROR, (_evt, data) => {
-        if (data?.fatal) {
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            hls.startLoad();
-          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+        tryFallbackStream();
+      };
+
+      const startHls = (urlToPlay: string, isDirectAttempt: boolean) => {
+        if (cancelled) return;
+        if (hlsInstanceRef.current) {
+          try {
+            hlsInstanceRef.current.destroy();
+          } catch {
+            // ignore
+          }
+          hlsInstanceRef.current = null;
+        }
+
+        const hls = new Hls({
+          enableWorker: false,
+          lowLatencyMode: false,
+          autoStartLoad: true,
+          maxBufferLength: 18,
+          maxMaxBufferLength: 45,
+          manifestLoadingTimeOut: 15000,
+          manifestLoadingMaxRetry: 2,
+          levelLoadingTimeOut: 15000,
+          fragLoadingTimeOut: 20000,
+          fragLoadingMaxRetry: 3,
+        });
+        hlsInstanceRef.current = hls;
+        hls.loadSource(urlToPlay);
+        hls.attachMedia(videoEl);
+        hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+          setBuffering(false);
+          setStreamError('');
+          if (data?.levels && data.levels.length > 0) {
+            const heights = Array.from(
+              new Set(
+                data.levels
+                  .map((l) => l.height)
+                  .filter((h): h is number => Boolean(h && h > 0))
+                  .sort((a, b) => b - a)
+                  .map((h) => `${h}p`)
+              )
+            );
+            if (heights.length > 0) {
+              setAvailableHlsQualities(['Auto', ...heights]);
+            }
+          }
+          safePlay();
+        });
+        hls.on(Hls.Events.FRAG_LOADED, () => {
+          netRetries = 0;
+          setBuffering(false);
+          setStreamError('');
+        });
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          setBuffering(false);
+          setStreamError('');
+        });
+        hls.on(Hls.Events.ERROR, (_evt, data) => {
+          if (!data?.fatal || cancelled) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 2) {
+            netRetries += 1;
+            window.setTimeout(() => {
+              if (!cancelled && hlsInstanceRef.current === hls) {
+                hls.startLoad();
+              }
+            }, 500 * netRetries);
+            return;
+          }
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+            mediaRetries += 1;
             hls.recoverMediaError();
-          } else {
-            setBuffering(false);
+            return;
           }
-        }
-      });
+          // If proxied /api/mp/ stream failed, automatically retry direct unproxied URL once
+          if (
+            !isDirectAttempt &&
+            canUseDirectFallback &&
+            proxiedUrl !== selectedUrl &&
+            !directBypassRef.current.has(selectedUrl)
+          ) {
+            directBypassRef.current.add(selectedUrl);
+            netRetries = 0;
+            mediaRetries = 0;
+            startHls(selectedUrl, true);
+            return;
+          }
+          tryNativeHlsOrNext();
+        });
+      };
+
+      startHls(playbackUrl, useDirectNow);
     } else {
-      videoEl.src = !selectedUrl.startsWith('/api/') ? encodeMpProxyUrl(selectedUrl) : selectedUrl;
+      const canUseDirectFallback = !selectedUrl.startsWith('/api/');
+      const proxiedUrl = canUseDirectFallback ? encodeMpProxyUrl(selectedUrl) : selectedUrl;
+      const useDirectNow = directBypassRef.current.has(selectedUrl);
+      videoEl.src = useDirectNow ? selectedUrl : proxiedUrl;
       videoEl.load();
-      videoEl.playbackRate = speedRef.current;
-      videoEl.play().catch(() => {});
+      safePlay();
     }
 
     return () => {
@@ -476,7 +598,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
         shakaInstanceRef.current = null;
       }
     };
-  }, [isAppxPlayer, isYoutube, selectedUrl, drmLicenseUrl, drmLicenseToken, batchId, chapterId, lectureId]);
+  }, [isAppxPlayer, isYoutube, selectedUrl, drmLicenseUrl, drmLicenseToken, batchId, chapterId, lectureId, retrySeed]);
 
   useEffect(() => {
     if (!isAppxPlayer) return;
@@ -779,12 +901,6 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   const fitLabel = videoFit === 'fill' ? 'Full' : videoFit === 'cover' ? 'Zoom' : 'Fit';
   const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
 
-  const isDlBusy =
-    downloadTask &&
-    (downloadTask.status === 'preparing' ||
-      downloadTask.status === 'downloading' ||
-      downloadTask.status === 'converting');
-
   const handleStageTap = (e: React.MouseEvent<HTMLDivElement>) => {
     if (locked) {
       resetHideTimer();
@@ -836,6 +952,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
             />
           ) : isYoutube ? (
             <iframe
+              key={youtubeVideoId}
               src={youtubeEmbedSrc}
               title={title}
               data-yt-watch="1"
@@ -856,15 +973,52 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
               onPlay={() => {
                 setPlaying(true);
                 setBuffering(false);
+                setStreamError('');
               }}
               onPlaying={() => {
                 setPlaying(true);
                 setBuffering(false);
+                setStreamError('');
               }}
               onPause={() => setPlaying(false)}
               onWaiting={() => setBuffering(true)}
               onCanPlay={() => setBuffering(false)}
+              onCanPlayThrough={() => setBuffering(false)}
               onLoadedData={() => setBuffering(false)}
+              onError={() => {
+                if (!hlsInstanceRef.current && !shakaInstanceRef.current) {
+                  // Try unproxied direct URL once before falling back to next quality/embed
+                  if (
+                    selectedUrl &&
+                    !selectedUrl.startsWith('/api/') &&
+                    encodeMpProxyUrl(selectedUrl) !== selectedUrl &&
+                    !directBypassRef.current.has(selectedUrl)
+                  ) {
+                    directBypassRef.current.add(selectedUrl);
+                    const el = directVideoRef.current;
+                    if (el) {
+                      el.src = selectedUrl;
+                      el.load();
+                      el.play().catch(() => {});
+                      return;
+                    }
+                  }
+                  const altQ = (qualities || []).find(
+                    (q) => q.url && !triedUrlsRef.current.has(q.url)
+                  );
+                  if (altQ?.url) {
+                    triedUrlsRef.current.add(altQ.url);
+                    setSelectedUrl(altQ.url);
+                    return;
+                  }
+                  if (effectiveEmbedUrl && !forceEmbedFallback) {
+                    setForceEmbedFallback(true);
+                    return;
+                  }
+                  setBuffering(false);
+                  setStreamError('Video play nahi ho paya. Retry karein.');
+                }
+              }}
               onTimeUpdate={(e) => {
                 setCurrentTime(e.currentTarget.currentTime);
                 if (e.currentTarget.currentTime > 0 && !e.currentTarget.paused) {
@@ -881,30 +1035,71 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
               <div className="hd-pl-poster-dim" />
               <div className="hd-pl-poster-mid">
                 <div className="hd-pl-ring" />
-                <img src={LOGO_URL} alt="hrrydoc" />
+                <img src={LOGO_URL} alt="Appx Hrry" />
                 <p>Loading Lecture Stream...</p>
               </div>
             </div>
           )}
 
           {/* Buffering Poster Overlay */}
-          {buffering && !isYoutube && (
+          {buffering && !streamError && !isYoutube && (
             <div className="hd-pl-poster">
               <div className="hd-pl-poster-dim" />
               <div className="hd-pl-poster-mid">
                 <div className="hd-pl-ring" />
-                <img src={LOGO_URL} alt="hrrydoc" />
+                <img src={LOGO_URL} alt="Appx Hrry" />
                 <p>Loading Lecture...</p>
+              </div>
+            </div>
+          )}
+
+          {/* Stream Error Retry Overlay */}
+          {streamError && !isYoutube && (
+            <div className="hd-pl-poster" style={{ zIndex: 35 }}>
+              <div className="hd-pl-poster-dim" />
+              <div className="hd-pl-poster-mid">
+                <p style={{ maxWidth: 260, textAlign: 'center', marginBottom: 10 }}>{streamError}</p>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triedUrlsRef.current = new Set();
+                      directBypassRef.current = new Set();
+                      nativeHlsTriedRef.current = new Set();
+                      setForceEmbedFallback(false);
+                      setStreamError('');
+                      setBuffering(true);
+                      setRetrySeed((s) => s + 1);
+                    }}
+                    className="hd-pl-chip"
+                    style={{ cursor: 'pointer', padding: '6px 14px', fontSize: 12 }}
+                  >
+                    Retry
+                  </button>
+                  {isAppxPlayer && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStreamError('');
+                        setUseDirectWorkerServer((v) => !v);
+                      }}
+                      className="hd-pl-chip"
+                      style={{ cursor: 'pointer', padding: '6px 14px', fontSize: 12 }}
+                    >
+                      Switch Player
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
 
           {/* Watermarks */}
           <div className="hd-pl-wm">
-            <img src={LOGO_URL} alt="hrrydoc" />
-            <span>hrrydoc</span>
+            <img src={LOGO_URL} alt="Appx Hrry" />
+            <span>Appx Hrry</span>
           </div>
-          <div className="hd-pl-wm2">hrrydoc</div>
+          <div className="hd-pl-wm2">APPX HRRY</div>
 
           {/* Double-tap feedback */}
           {seekFx && (
@@ -1167,20 +1362,6 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
                       Switch to Native Player
                     </button>
                   )}
-
-                  {onDownloadVideo && (
-                    <button
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onDownloadVideo(selectedQualityLabel);
-                      }}
-                      className="hd-pl-srv"
-                    >
-                      {isDlBusy
-                        ? `Downloading ${downloadTask?.progress}%...`
-                        : `Save MP4 (${selectedQualityLabel})`}
-                    </button>
-                  )}
                 </div>
               )}
             </div>
@@ -1191,16 +1372,16 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       {/* Lecture Info & Notes CTA */}
       <div className="hd-pl-info">
         <div className="hd-pl-crumb">
-          <img src={LOGO_URL} alt="hrrydoc" />
+          <img src={LOGO_URL} alt="Appx Hrry" />
           <span>
-            {[batchName, subjectName].filter(Boolean).join(' • ') || 'hrrydoc Classroom'}
+            {[batchName, subjectName].filter(Boolean).join(' • ') || 'Appx Hrry Classroom'}
           </span>
         </div>
 
         <h1>{title}</h1>
 
-        <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
-          {hasPdf && (onOpenPdf || pdfHref) && (
+        {hasPdf && (onOpenPdf || pdfHref) && (
+          <div className="pt-1">
             <button
               onClick={() => {
                 if (onOpenPdf) {
@@ -1212,30 +1393,10 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
               className="hd-pl-pdf"
             >
               <FileText className="w-5 h-5" />
-              <span>Open Class PDF Notes</span>
+              <span>View Class Notes (PDF)</span>
             </button>
-          )}
-
-          {onDownloadVideo && (
-            <button
-              onClick={() => onDownloadVideo(selectedQualityLabel)}
-              className="hd-pl-pdf !bg-none !bg-white/10 border border-white/15 !shadow-none"
-            >
-              {isDlBusy ? (
-                <Loader2 className="w-5 h-5 animate-spin" />
-              ) : (
-                <Download className="w-5 h-5" />
-              )}
-              <span>
-                {isDlBusy
-                  ? `Downloading MP4 (${downloadTask?.progress}%)`
-                  : downloadTask?.status === 'ready'
-                  ? 'Save MP4 to Gallery'
-                  : `Download Video (.mp4)`}
-              </span>
-            </button>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* More Lectures List */}
@@ -1389,17 +1550,17 @@ const PdfPageCanvas: React.FC<{ pdfDoc: any; pageNumber: number; zoom: number }>
   }, [pdfDoc, pageNumber, zoom]);
 
   return (
-    <div className="relative bg-white shadow-md rounded-xl overflow-hidden border border-[#e4e0db] my-2 max-w-full flex flex-col items-center">
+    <div className="relative bg-white shadow-xl rounded-2xl overflow-hidden border border-orange-500/20 my-2 max-w-full flex flex-col items-center">
       {!rendered && (
-        <div className="py-16 px-20 flex items-center justify-center text-xs text-[#7b7b88]">
-          <Loader2 className="w-5 h-5 animate-spin mr-2 text-[#3338c9]" />
+        <div className="py-16 px-20 flex items-center justify-center text-xs text-slate-600">
+          <Loader2 className="w-5 h-5 animate-spin mr-2 text-orange-500" />
           <span>Rendering Page {pageNumber}...</span>
         </div>
       )}
       <canvas ref={canvasRef} className="block max-w-full h-auto" />
-      <div className="w-full py-1.5 px-3 bg-[#f6f4f1] border-t border-[#e4e0db] flex items-center justify-between text-[11px] font-semibold text-[#7b7b88]">
+      <div className="w-full py-1.5 px-3 bg-[#161210] border-t border-white/10 flex items-center justify-between text-[11px] font-semibold text-slate-300">
         <span>Page {pageNumber}</span>
-        <span>hrrydoc</span>
+        <span className="font-display text-orange-400">Appx Hrry</span>
       </div>
     </div>
   );
@@ -1409,18 +1570,14 @@ export const PdfViewerView: React.FC<PdfViewerModalProps> = ({
   title,
   pdfUrl,
   pdfKey,
-  batchName,
-  subjectName,
   onBack,
 }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [blobUrl, setBlobUrl] = useState<string>('');
-  const [pdfBlob, setPdfBlob] = useState<Blob | null>(null);
   const [pdfDoc, setPdfDoc] = useState<any>(null);
   const [numPages, setNumPages] = useState<number>(0);
   const [zoom, setZoom] = useState(100);
-  const [savedOffline, setSavedOffline] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -1445,7 +1602,6 @@ export const PdfViewerView: React.FC<PdfViewerModalProps> = ({
         createdUrl = URL.createObjectURL(blob);
         if (!active) return;
 
-        setPdfBlob(blob);
         setBlobUrl(createdUrl);
 
         try {
@@ -1465,7 +1621,7 @@ export const PdfViewerView: React.FC<PdfViewerModalProps> = ({
         if (active) setLoading(false);
       } catch (err: any) {
         if (active) {
-          setError(err?.message || 'Unable to load PDF file');
+          setError(err?.message || 'Unable to load PDF notes');
           setLoading(false);
         }
       }
@@ -1478,44 +1634,14 @@ export const PdfViewerView: React.FC<PdfViewerModalProps> = ({
     };
   }, [pdfUrl, pdfKey]);
 
-  const handleDownloadDevice = () => {
-    const target = blobUrl || pdfUrl;
-    const a = document.createElement('a');
-    a.href = target;
-    a.download = `${(title || 'hrrydoc-Notes').replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  };
-
-  const handleSaveOffline = async () => {
-    if (!pdfBlob) return;
-    try {
-      await saveOfflineDownload({
-        id: `pdf_${Date.now()}_${title}`,
-        type: 'pdf',
-        title,
-        batchName,
-        subjectName,
-        createdAt: Date.now(),
-        size: pdfBlob.size,
-        mimeType: 'application/pdf',
-        blob: pdfBlob,
-      });
-      setSavedOffline(true);
-    } catch {
-      // ignore
-    }
-  };
-
   return (
-    <div className="hd-app !max-w-[820px] !pb-8">
-      {/* Top Bar */}
+    <div className="hd-app !max-w-[860px] !pb-8">
+      {/* Top Bar — View Only (No Downloads) */}
       <header className="hd-bar">
         <button onClick={onBack} className="hd-bar-back min-w-0 flex-1">
           <ArrowLeft className="w-5 h-5 shrink-0" />
           <span className="hd-bar-title">
-            {title || 'PDF Notes'}
+            {title || 'Class Notes'}
             {numPages > 0 ? ` (${numPages}p)` : ''}
           </span>
         </button>
@@ -1525,37 +1651,20 @@ export const PdfViewerView: React.FC<PdfViewerModalProps> = ({
             onClick={() => setZoom((z) => Math.max(60, z - 20))}
             className="hd-ibtn"
             title="Zoom Out"
+            aria-label="Zoom out"
           >
             <ZoomOut className="w-4 h-4" />
           </button>
+          <span className="text-[11.5px] font-bold text-slate-300 tabular-nums min-w-[38px] text-center">
+            {zoom}%
+          </span>
           <button
             onClick={() => setZoom((z) => Math.min(200, z + 20))}
             className="hd-ibtn"
             title="Zoom In"
+            aria-label="Zoom in"
           >
             <ZoomIn className="w-4 h-4" />
-          </button>
-
-          {pdfBlob && (
-            <button
-              onClick={handleSaveOffline}
-              className="hd-ibtn"
-              title={savedOffline ? 'Saved Offline' : 'Save Offline'}
-            >
-              {savedOffline ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-300" />
-              ) : (
-                <Download className="w-4 h-4" />
-              )}
-            </button>
-          )}
-
-          <button
-            onClick={handleDownloadDevice}
-            className="hd-view !bg-white !text-[#3338c9] !px-3 !py-1.5 !text-xs !shadow-none"
-            title="Download PDF"
-          >
-            PDF
           </button>
         </div>
       </header>
@@ -1564,25 +1673,15 @@ export const PdfViewerView: React.FC<PdfViewerModalProps> = ({
       <div className="hd-page flex flex-col items-center">
         {loading ? (
           <div className="hd-empty w-full my-8">
-            <Loader2 className="w-8 h-8 text-[#3338c9] hd-spin" />
-            <div>Loading PDF Notes...</div>
+            <Loader2 className="w-8 h-8 text-orange-400 hd-spin" />
+            <div>Loading Class Notes...</div>
           </div>
         ) : error ? (
           <div className="hd-empty w-full my-8">
             <p className="hd-err">{error}</p>
-            <div className="flex items-center gap-3">
-              <button onClick={onBack} className="hd-view hd-ghost">
-                Go Back
-              </button>
-              <a
-                href={pdfUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="hd-view"
-              >
-                Open Externally
-              </a>
-            </div>
+            <button onClick={onBack} className="hd-view hd-ghost">
+              Go Back
+            </button>
           </div>
         ) : pdfDoc && numPages > 0 ? (
           <div className="w-full flex flex-col items-center">
@@ -1598,9 +1697,9 @@ export const PdfViewerView: React.FC<PdfViewerModalProps> = ({
         ) : (
           <div className="w-full h-[calc(100vh-88px)] flex justify-center overflow-auto">
             <iframe
-              src={`${blobUrl || pdfUrl}#toolbar=1&navpanes=0`}
+              src={`${blobUrl || pdfUrl}#toolbar=0&navpanes=0`}
               title={title}
-              className="w-full h-full border-0 bg-white rounded-xl"
+              className="w-full h-full border-0 bg-white rounded-2xl"
             />
           </div>
         )}

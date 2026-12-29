@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Crown } from 'lucide-react';
 
 interface SplashScreenProps {
   onComplete: () => void;
@@ -10,7 +11,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onComplete }) => {
 
   useEffect(() => {
     const start = performance.now();
-    const duration = 1200;
+    const duration = 1250;
     let rafId: number;
 
     const tick = (now: number) => {
@@ -31,28 +32,32 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onComplete }) => {
 
   return (
     <div className={`hd-splash ${exiting ? 'hd-leave' : ''}`}>
-      <div className="hd-splash-foot uppercase tracking-widest">
-        hrrydoc • Portal
+      <div className="hd-splash-top-badge">
+        <Crown className="w-3.5 h-3.5" />
+        <span>VIP Study Hub</span>
       </div>
 
       <div className="hd-splash-mid">
         <div className="hd-splash-logo">
+          <div className="hd-splash-glow" />
           <div className="hd-ring" />
           <div className="hd-ring hd-ring2" />
-          <img src="/assets/aistudio/hrry-logo_20a2e5c1.png" alt="hrrydoc" />
+          <img src="/assets/aistudio/hrry-logo_20a2e5c1.png" alt="Appx Hrry" />
         </div>
 
-        <h1>hrrydoc</h1>
-        <p>LEARN • PRACTICE • SUCCEED</p>
+        <h1 className="font-display">
+          APPX <span>HRRY</span>
+        </h1>
+        <p>ALL STUDY APPS · WATCH · NOTES</p>
 
         <div className="hd-splash-bar">
           <div style={{ width: `${progress}%` }} />
         </div>
-        <small>LOADING BATCHES • {progress}%</small>
+        <small className="tabular-nums">INITIALIZING · {progress}%</small>
       </div>
 
       <div className="hd-splash-foot">
-        Crafted for Students • hrrydoc
+        Crafted for Students · Appx Hrry
       </div>
     </div>
   );

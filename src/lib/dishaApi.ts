@@ -1,7 +1,195 @@
 const STORAGE_KEY = 'gb_study_disha_creds';
+const SELECTED_APP_KEY = 'hrry_selected_app_v1';
+const FAVORITE_APPS_KEY = 'hrry_favorite_apps_v1';
+const GUEST_MODE_KEY = 'hrry_guest_mode_v1';
 const BROWSER_VAULT_KEY = 'gb_study_browser_vault_v8';
 export const GB_IMMUTABLE_BRAND = 'hrrydoc';
 export const GB_IMMUTABLE_TELEGRAM_URL = 'https://t.me/hrbseb10thallcorse';
+
+export interface SelectedApp {
+  id: string;
+  slug?: string;
+  name: string;
+  apiBase?: string;
+  webOrigin?: string;
+  isDefault?: boolean;
+  isActive?: boolean;
+  isFeatured?: boolean;
+  subtitle?: string;
+  courseCount?: number;
+}
+
+export function isValidAppId(id?: string | null): boolean {
+  const clean = String(id || '').trim();
+  return Boolean(clean && clean.length <= 64 && /^[a-zA-Z0-9_-]+$/.test(clean));
+}
+
+export function getSelectedApp(): SelectedApp | null {
+  try {
+    const raw = localStorage.getItem(SELECTED_APP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.id === 'string' && typeof parsed.name === 'string' && isValidAppId(parsed.id)) {
+      return parsed as SelectedApp;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSelectedApp(app: SelectedApp): void {
+  try {
+    localStorage.setItem(SELECTED_APP_KEY, JSON.stringify(app));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearSelectedApp(): void {
+  try {
+    localStorage.removeItem(SELECTED_APP_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function appNameToSlug(name: string): string {
+  const s = String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return s || 'app';
+}
+
+export function getAppIdFromUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const pathMatch = window.location.pathname.match(/^\/app\/([^/?#]+)/i);
+    if (pathMatch?.[1]) {
+      const decoded = decodeURIComponent(pathMatch[1]).trim();
+      if (isValidAppId(decoded)) return decoded;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const qApp = String(params.get('app') || '').trim();
+    if (qApp && isValidAppId(qApp)) return qApp;
+  } catch {
+    // ignore malformed URLs
+  }
+  return '';
+}
+
+export function syncAppUrl(app: SelectedApp | string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('app');
+    const rawSlug =
+      typeof app === 'string'
+        ? app
+        : app
+        ? app.slug || (app.id === 'default' ? 'disha-online-classes' : appNameToSlug(app.name))
+        : '';
+    if (rawSlug && isValidAppId(rawSlug)) {
+      const nextPath = `/app/${encodeURIComponent(rawSlug)}`;
+      const nextSearch = url.searchParams.toString();
+      const target = `${nextPath}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`;
+      if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== target) {
+        window.history.replaceState({}, '', target);
+      }
+    } else {
+      url.searchParams.delete('login');
+      const nextSearch = url.searchParams.toString();
+      const nextPath = /^\/app(\/|$)/i.test(url.pathname) ? '/' : url.pathname;
+      const target = `${nextPath}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`;
+      if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== target) {
+        window.history.replaceState({}, '', target);
+      }
+    }
+  } catch {
+    // ignore history API issues
+  }
+}
+
+function getActiveAppId(): string {
+  return getSelectedApp()?.id || getAppIdFromUrl() || 'default';
+}
+
+function getCredsStorageKey(appId = getActiveAppId()): string {
+  return !appId || appId === 'default' ? STORAGE_KEY : `hrry_app_creds_${appId}`;
+}
+
+export function getSavedFavoriteApps(): SelectedApp[] {
+  try {
+    const raw = localStorage.getItem(FAVORITE_APPS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => x && typeof x.id === 'string' && typeof x.name === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveFavoriteApps(apps: SelectedApp[]): void {
+  try {
+    localStorage.setItem(FAVORITE_APPS_KEY, JSON.stringify(apps));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function setGuestMode(active: boolean): void {
+  try {
+    if (active) {
+      sessionStorage.setItem(GUEST_MODE_KEY, '1');
+    } else {
+      sessionStorage.removeItem(GUEST_MODE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function isGuestMode(): boolean {
+  try {
+    return sessionStorage.getItem(GUEST_MODE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchAppxApps(
+  q = '',
+  offset = 0,
+  limit = 48,
+  onlyActive = false
+): Promise<{
+  items: SelectedApp[];
+  total: number;
+  allCount: number;
+  activeCount: number;
+  hasMore: boolean;
+}> {
+  const qs = new URLSearchParams({
+    q: String(q || '').trim(),
+    offset: String(Math.max(0, offset)),
+    limit: String(Math.min(120, Math.max(1, limit))),
+    ...(onlyActive ? { onlyActive: '1' } : {}),
+  });
+  const res = await fetch(`/api/apps?${qs.toString()}`);
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json?.success) {
+    throw new Error(json?.error || 'Unable to load apps directory');
+  }
+  return {
+    items: Array.isArray(json.items) ? json.items : [],
+    total: Number(json.total ?? 0),
+    allCount: Number(json.allCount ?? 0),
+    activeCount: Number(json.activeCount ?? 0),
+    hasMore: Boolean(json.hasMore),
+  };
+}
 
 export function getLiveDomTelegramUrl(): string {
   return GB_IMMUTABLE_TELEGRAM_URL;
@@ -81,6 +269,9 @@ export interface BatchItem {
   endDate?: string;
   examCategory?: string;
   FolderWiseCourse?: number;
+  isUnlocked?: boolean;
+  isEnrolled?: boolean;
+  isFree?: boolean;
 }
 
 export interface SubjectItem {
@@ -89,6 +280,8 @@ export interface SubjectItem {
   logo?: string;
   image?: string;
   totalLectures?: number;
+  videosCount?: number;
+  pdfsCount?: number;
   isFolder?: boolean;
 }
 
@@ -165,9 +358,9 @@ export interface PdfItem {
   resolvedChapterId?: string;
 }
 
-export function getSavedDishaCreds(): DishaCreds | null {
+export function getSavedDishaCreds(appId?: string): DishaCreds | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(getCredsStorageKey(appId));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (parsed?.userId && parsed?.token) return parsed;
@@ -177,12 +370,12 @@ export function getSavedDishaCreds(): DishaCreds | null {
   }
 }
 
-export function saveDishaCreds(creds: DishaCreds): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(creds));
+export function saveDishaCreds(creds: DishaCreds, appId?: string): void {
+  localStorage.setItem(getCredsStorageKey(appId), JSON.stringify(creds));
 }
 
-export function clearDishaCreds(): void {
-  localStorage.removeItem(STORAGE_KEY);
+export function clearDishaCreds(appId?: string): void {
+  localStorage.removeItem(getCredsStorageKey(appId));
 }
 
 function getAuthHeaders(): Record<string, string> {
@@ -256,6 +449,7 @@ async function gbProtectedFetch(urlWithQuery: string, init?: RequestInit): Promi
   const headers: Record<string, string> = {
     ...getAuthHeaders(),
     ...(init?.headers as Record<string, string>),
+    'x-app-id': getActiveAppId(),
     'x-gb-nonce': nonce,
     'x-gb-sig': sig,
     'x-gb-vault': 'v1',
@@ -335,7 +529,8 @@ export async function loginDishaDirect(mobileOrEmail: string, password: string):
 export const loginToDisha = loginDishaDirect;
 
 export async function fetchBatches(): Promise<{ data: BatchItem[]; source: string }> {
-  const vaultKey = 'batches:all';
+  const appId = getActiveAppId();
+  const vaultKey = `${appId}:batches:all`;
   if (inFlightClientRequests.has(vaultKey)) {
     return inFlightClientRequests.get(vaultKey)!;
   }
@@ -365,8 +560,10 @@ export async function fetchBatches(): Promise<{ data: BatchItem[]; source: strin
   }
 }
 
-export async function fetchSubjects(batchId: string): Promise<{ data: SubjectItem[]; isFolderWise: boolean }> {
-  const vaultKey = `subjects:${batchId}`;
+export async function fetchSubjects(
+  batchId: string
+): Promise<{ data: SubjectItem[]; isFolderWise: boolean; authRequired?: boolean; emptyReason?: string }> {
+  const vaultKey = `${getActiveAppId()}:subjects:${batchId}`;
   if (inFlightClientRequests.has(vaultKey)) {
     return inFlightClientRequests.get(vaultKey)!;
   }
@@ -378,6 +575,14 @@ export async function fetchSubjects(batchId: string): Promise<{ data: SubjectIte
         const result = { data: json.data, isFolderWise: Boolean(json.isFolderWise) };
         saveToBrowserVault(vaultKey, result);
         return result;
+      }
+      if (json?.authRequired) {
+        return {
+          data: [],
+          isFolderWise: false,
+          authRequired: true,
+          emptyReason: typeof json.emptyReason === 'string' ? json.emptyReason : undefined,
+        };
       }
     } catch {
       // Fallback to browser vault
@@ -401,7 +606,7 @@ export async function fetchChapters(
   subjectId: string,
   isFolder = false
 ): Promise<{ data: ChapterItem[]; isFolderWise: boolean }> {
-  const vaultKey = `chapters:${batchId}:${subjectId}:${isFolder}`;
+  const vaultKey = `${getActiveAppId()}:chapters:${batchId}:${subjectId}:${isFolder}`;
   if (inFlightClientRequests.has(vaultKey)) {
     return inFlightClientRequests.get(vaultKey)!;
   }
@@ -444,7 +649,7 @@ export async function fetchLecturesAndPdfs(
   chapterName = '',
   subjectName = ''
 ): Promise<{ lectures: LectureItem[]; pdfs: PdfItem[]; subFolders?: SubFolderItem[] }> {
-  const vaultKey = `lectures:${batchId}:${subjectId}:${chapterId}:${isFolder}`;
+  const vaultKey = `${getActiveAppId()}:lectures:${batchId}:${subjectId}:${chapterId}:${isFolder}`;
   if (inFlightClientRequests.has(vaultKey)) {
     return inFlightClientRequests.get(vaultKey)!;
   }
@@ -556,7 +761,7 @@ export async function fetchVideoDetails(
     };
   }
 
-  const videoReqKey = `video:${effectiveBatchId}:${lectureId}`;
+  const videoReqKey = `${getActiveAppId()}:video:${effectiveBatchId}:${lectureId}`;
   if (inFlightClientRequests.has(videoReqKey)) {
     return inFlightClientRequests.get(videoReqKey)!;
   }
@@ -741,6 +946,7 @@ export function buildOpenPdfNewTabUrl(
   if (params.rawPdfUrl) qs.set('u', params.rawPdfUrl);
   if (params.pdfKey) qs.set('k', params.pdfKey);
   const creds = getSavedDishaCreds();
+  qs.set('appId', getActiveAppId());
   if (creds) {
     qs.set('userId', creds.userId);
     qs.set('token', creds.token);
@@ -964,7 +1170,7 @@ export async function fetchLiveClasses(
   upcoming: LiveClassItem[];
   recentLive: LiveClassItem[];
 }> {
-  const vaultKey = `live:${batchId}`;
+  const vaultKey = `${getActiveAppId()}:live:${batchId}`;
   if (inFlightClientRequests.has(vaultKey)) {
     return inFlightClientRequests.get(vaultKey)!;
   }
@@ -998,3 +1204,168 @@ export async function fetchLiveClasses(
   }
 }
 
+// =========================================================================
+// Test Series Types & API Helpers (Multi-App Scoped)
+// =========================================================================
+
+export interface TestSeriesExam {
+  name: string;
+  count: number;
+}
+
+export interface TestSeriesItem {
+  id: string;
+  title: string;
+  logo?: string;
+  exam: string;
+  price?: number | string;
+  mrp?: number | string;
+  isFree: boolean;
+  isPurchased?: boolean;
+  isUnlocked?: boolean;
+  totalTests: number;
+  totalFreeTests: number;
+  totalPdfs: number;
+  freeTests?: number;
+  pdfCount?: number;
+}
+
+export interface TestSeriesSubject {
+  id: string;
+  name: string;
+  isFree?: boolean;
+  testCount: number;
+}
+
+export interface TestSeriesTestItem {
+  id: string;
+  title: string;
+  durationMinutes: number;
+  totalQuestions: number;
+  questionCount: number;
+  totalMarks: number;
+  positiveMarks: number;
+  negativeMarks: number;
+  isFree?: boolean;
+  isLocked?: boolean;
+  pdfUrl?: string;
+  solutionPdfUrl?: string;
+}
+
+export interface TestSeriesPdfItem {
+  id: string;
+  title: string;
+  pdfUrl: string;
+  isFree?: boolean;
+}
+
+export interface TestSeriesOption {
+  index: number;
+  label: string;
+  text: string;
+  images: string[];
+}
+
+export interface TestSeriesQuestion {
+  id: string;
+  question: string;
+  subjectTitle?: string;
+  images: string[];
+  options: TestSeriesOption[];
+  answer: number; // 1-based index matching Appx convention
+  solution?: string;
+  solutionHeading?: string;
+  solutionText: string;
+  solutionImages: string[];
+  positiveMarks: number;
+  negativeMarks: number;
+}
+
+export interface SavedTestAttempt {
+  testId: string;
+  testSeriesId: string;
+  subjectId: string;
+  title: string;
+  score: number;
+  totalMarks: number;
+  correct: number;
+  wrong: number;
+  skipped: number;
+  totalQuestions: number;
+  accuracy: number;
+  timeTakenSec: number;
+  attemptedAt: string;
+}
+
+function getAttemptsStorageKey(appId: string): string {
+  return `hrry_test_attempts_${appId || 'default'}`;
+}
+
+export function getSavedTestAttempts(appId: string): Record<string, SavedTestAttempt> {
+  try {
+    const raw = localStorage.getItem(getAttemptsStorageKey(appId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveTestAttempt(appId: string, attempt: SavedTestAttempt): Record<string, SavedTestAttempt> {
+  const map = getSavedTestAttempts(appId);
+  const next = { ...map, [attempt.testId]: attempt };
+  try {
+    localStorage.setItem(getAttemptsStorageKey(appId), JSON.stringify(next));
+  } catch {
+    // ignore quota errors
+  }
+  return next;
+}
+
+export async function fetchTestSeriesList(search = ''): Promise<TestSeriesItem[]> {
+  const qs = new URLSearchParams(search ? { q: search } : {});
+  const json = await gbProtectedFetch(`/api/disha/testseries${qs.toString() ? `?${qs.toString()}` : ''}`);
+  return Array.isArray(json?.items) ? json.items : Array.isArray(json?.data) ? json.data : [];
+}
+
+export async function fetchTestSeriesExams(): Promise<TestSeriesExam[]> {
+  const json = await gbProtectedFetch('/api/disha/testseries/exams');
+  return Array.isArray(json?.items) ? json.items : Array.isArray(json?.data) ? json.data : [];
+}
+
+export async function fetchTestSeriesSubjects(testSeriesId: string): Promise<TestSeriesSubject[]> {
+  const qs = new URLSearchParams({ testSeriesId });
+  const json = await gbProtectedFetch(`/api/disha/testseries/subjects?${qs.toString()}`);
+  return Array.isArray(json?.items) ? json.items : Array.isArray(json?.data) ? json.data : [];
+}
+
+export async function fetchTestSeriesTitles(
+  testSeriesId: string,
+  subjectId: string
+): Promise<{
+  tests: TestSeriesTestItem[];
+  pdfs: TestSeriesPdfItem[];
+  subjective: TestSeriesPdfItem[];
+}> {
+  const qs = new URLSearchParams({ testSeriesId, subjectId });
+  const json = await gbProtectedFetch(`/api/disha/testseries/titles?${qs.toString()}`);
+  return {
+    tests: Array.isArray(json?.tests) ? json.tests : [],
+    pdfs: Array.isArray(json?.pdfs) ? json.pdfs : [],
+    subjective: Array.isArray(json?.subjective) ? json.subjective : [],
+  };
+}
+
+export async function fetchTestQuestions(
+  testSeriesId: string,
+  subjectId: string,
+  testId: string
+): Promise<{ durationMinutes: number; questions: TestSeriesQuestion[] }> {
+  const qs = new URLSearchParams({ testSeriesId, subjectId, testId });
+  const json = await gbProtectedFetch(`/api/disha/testseries/questions?${qs.toString()}`);
+  return {
+    durationMinutes: Number(json?.durationMinutes ?? 30) || 30,
+    questions: Array.isArray(json?.questions) ? json.questions : [],
+  };
+}

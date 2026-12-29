@@ -87,7 +87,7 @@ export const HumanVerificationGate: React.FC<HumanVerificationGateProps> = ({
           <span className="hd-cf-left">
             <span className="hd-cf-check">
               {status === 'checking' ? (
-                <Loader2 className="w-4 h-4 hd-spin text-[#3338c9]" />
+                <Loader2 className="w-4 h-4 hd-spin text-orange-400" />
               ) : status === 'verified' ? (
                 <Check className="w-4 h-4 text-white stroke-[3]" />
               ) : null}
@@ -113,11 +113,11 @@ export const HumanVerificationGate: React.FC<HumanVerificationGateProps> = ({
           <p className="hd-err !mt-3">{errorMsg}</p>
         )}
 
-        <div className="mt-4 pt-3 border-t border-slate-200/80 text-center space-y-1">
-          <p className="text-[11px] font-semibold text-slate-500">
-            Ray ID: <span className="font-mono text-slate-700">{rayId}</span>
+        <div className="mt-4 pt-3 border-t border-white/10 text-center space-y-1">
+          <p className="text-[11px] font-semibold text-slate-400">
+            Ray ID: <span className="font-mono text-slate-200">{rayId}</span>
           </p>
-          <p className="text-[10.5px] font-medium text-slate-400">
+          <p className="text-[10.5px] font-medium text-slate-500">
             Performance &amp; security by Cloudflare • hrrydoc Shield
           </p>
         </div>

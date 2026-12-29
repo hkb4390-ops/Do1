@@ -4,6 +4,33 @@ import path from 'path';
 import fs from 'fs';
 import { spawn } from 'child_process';
 import { Readable } from 'stream';
+import {
+  getAppEntryById,
+  searchAppCatalog,
+  formatPublicAppItem,
+  getActiveAppContext,
+  isDefaultApp,
+  isEduTeriaApp,
+  isFuturekulApp,
+  runWithAppContext,
+  isAllowedCatalogHost,
+} from './appCatalog';
+import {
+  getEduTeriaBatches,
+  getEduTeriaSubjects,
+  getEduTeriaChapters,
+  getEduTeriaLectures,
+  getEduTeriaVideoById,
+  getEduTeriaPdfById,
+} from './eduteria';
+import {
+  getFuturekulBatches,
+  getFuturekulSubjects,
+  getFuturekulChapters,
+  getFuturekulLectures,
+  getFuturekulVideoById,
+  getFuturekulPdfById,
+} from './futurekul';
 
 const DISHA_API = 'https://dishaonlineclassesapi.classx.co.in';
 const APPX_PLAY_ORIGIN = 'https://appx-play.classx.co.in';
@@ -108,6 +135,7 @@ const SIBLING_COURSE_MAP: Readonly<Record<string, { hostCourseId: string; crashF
 
 function resolveEffectiveCourseId(batchId: string): string {
   const clean = String(batchId || "").trim();
+  if (!isDefaultApp()) return clean;
   const suffix = clean.includes("_") ? clean.split("_").pop() || clean : clean;
   return SIBLING_COURSE_MAP[suffix]?.hostCourseId || suffix;
 }
@@ -115,6 +143,7 @@ function resolveEffectiveCourseId(batchId: string): string {
 function resolveCompositeCourseId(rawCourseId: string, fallbackCourseId?: string): string {
   const clean = String(rawCourseId || fallbackCourseId || "").trim();
   if (!clean) return "";
+  if (!isDefaultApp()) return clean;
   if (clean.includes("_")) {
     const [prefix, suffix] = clean.split("_");
     const mappedSuffix = SIBLING_COURSE_MAP[suffix]?.hostCourseId || suffix;
@@ -142,6 +171,8 @@ const ALLOWED_MEDIA_HOST_SUFFIXES = [
   '.ytimg.com',
   '.youtube.com',
   '.youtu.be',
+  '.futurekul.com',
+  '.hranker.com',
 ];
 
 function isAllowedMediaUrl(rawUrl: string): boolean {
@@ -163,8 +194,11 @@ function isAllowedMediaUrl(rawUrl: string): boolean {
     ) {
       return false;
     }
-    return ALLOWED_MEDIA_HOST_SUFFIXES.some(
-      (suffix) => host === suffix.slice(1) || host.endsWith(suffix)
+    return (
+      isAllowedCatalogHost(host) ||
+      ALLOWED_MEDIA_HOST_SUFFIXES.some(
+        (suffix) => host === suffix.slice(1) || host.endsWith(suffix)
+      )
     );
   } catch {
     return false;
@@ -176,7 +210,7 @@ function sanitizeCustomCreds(headerToken?: string, headerUserId?: string): { tok
   const cleanUid = String(headerUserId).trim();
   const cleanTok = String(headerToken).trim();
   if (!cleanUid || !cleanTok || cleanTok.length < 20) return {};
-  if (POOL_USER_IDS.has(cleanUid)) {
+  if (isDefaultApp() && POOL_USER_IDS.has(cleanUid)) {
     return {};
   }
   return { token: cleanTok, userId: cleanUid };
@@ -236,6 +270,7 @@ const VERIFIED_COURSE_OWNER_REDIRECT: Readonly<Record<string, string>> = Object.
 });
 
 function getCandidateCourseOwners(batchId: string, slot = 1): Array<{ userId: string; token: string; ownerKey: string }> {
+  if (!isDefaultApp()) return [];
   const cleanId = resolveEffectiveCourseId(batchId);
   const rawSuffix = String(batchId || '').includes('_')
     ? String(batchId).split('_').pop() || cleanId
@@ -278,16 +313,19 @@ function getCandidateCourseOwners(batchId: string, slot = 1): Array<{ userId: st
 }
 
 async function getBatchOwnerCreds(batchId: string, slot = 1): Promise<{ userId: string; token: string; ownerKey?: string } | null> {
+  if (!isDefaultApp()) return null;
   const candidates = getCandidateCourseOwners(batchId, slot);
   return candidates[0] || (DEFAULT_OWNER_POOL['87'] ? { ...DEFAULT_OWNER_POOL['87'], ownerKey: '87' } : null);
 }
 
 function decryptDishaField(encrypted: unknown): string {
-  if (!encrypted || typeof encrypted !== 'string' || !encrypted.includes(':')) {
-    return typeof encrypted === 'string' ? encrypted : '';
-  }
+  if (!encrypted || typeof encrypted !== 'string') return '';
+  const trimmed = encrypted.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (!trimmed.includes(':')) return trimmed;
   try {
-    const [cipherB64, ivB64] = encrypted.split(':');
+    const [cipherB64, ivB64] = trimmed.split(':');
     if (!cipherB64 || !ivB64) return '';
     const cipherBytes = Buffer.from(cipherB64, 'base64');
     const ivBytes = Buffer.from(ivB64, 'base64');
@@ -357,6 +395,7 @@ function buildDishaHeaders(token?: string, userId?: string): Record<string, stri
   const seed = ++jwtRotationCounter;
   const virtualIp = generateVirtualClientIp(seed);
   const ua = ROTATING_USER_AGENTS[seed % ROTATING_USER_AGENTS.length];
+  const activeApp = getActiveAppContext();
   const headers: Record<string, string> = {
     'Auth-Key': 'appxapi',
     'Client-Service': 'Appx',
@@ -367,6 +406,10 @@ function buildDishaHeaders(token?: string, userId?: string): Record<string, stri
     'CF-Connecting-IP': virtualIp,
     'True-Client-IP': virtualIp,
   };
+  if (!activeApp.isDefault) {
+    headers['Origin'] = activeApp.webOrigin;
+    headers['Referer'] = `${activeApp.webOrigin}/`;
+  }
   if (token) headers['Authorization'] = rotateJwtForAntiRateLimit(token);
   if (userId) headers['User-ID'] = userId;
   return headers;
@@ -493,10 +536,14 @@ async function dishaGet(
   ttlMs = 60000,
   allowStaleFallback = true
 ): Promise<any> {
+  const activeApp = getActiveAppContext();
   const isAuthenticated = Boolean(token && userId);
-  const cacheKey = `${isAuthenticated ? userId : 'public'}:${endpoint}`;
+  const cacheKey = activeApp.isDefault
+    ? `${isAuthenticated ? userId : 'public'}:${endpoint}`
+    : `${activeApp.id}:${isAuthenticated ? userId : 'public'}:${endpoint}`;
   const now = Date.now();
   const isSingleUseVideoEndpoint = endpoint.includes('fetchVideoDetailsById');
+  const canUseDiskVault = activeApp.isDefault && allowStaleFallback && !isSingleUseVideoEndpoint;
 
   const cached = dishaResponseCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
@@ -506,7 +553,7 @@ async function dishaGet(
     dishaResponseCache.delete(cacheKey);
   }
 
-  if (isSingleUseVideoEndpoint) {
+  if (isSingleUseVideoEndpoint && activeApp.isDefault) {
     const vaultHit = lastKnownGoodCache.get(cacheKey);
     if (vaultHit && isFreshVideoDetailPayload(vaultHit)) {
       const effectiveTtl = Math.min(ttlMs, 20 * 60 * 1000);
@@ -535,7 +582,6 @@ async function dishaGet(
 
     const currentToken = token;
     const currentUserId = userId;
-    const canUseVaultFallback = allowStaleFallback && !isSingleUseVideoEndpoint;
     const maxAttempts = isSingleUseVideoEndpoint ? 1 : 4;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -546,14 +592,14 @@ async function dishaGet(
       laneLastTime[lane] = Date.now();
 
       try {
-        const res = await fetch(`${DISHA_API}${endpoint}`, {
+        const res = await fetch(`${activeApp.apiBase}${endpoint}`, {
           headers: buildDishaHeaders(currentToken, currentUserId),
         });
 
         const text = await res.text();
         if (res.status === 429 || res.status >= 500 || text.trim().startsWith('Too Many Requests')) {
           if (isSingleUseVideoEndpoint) {
-            if (currentUserId && (res.status === 429 || text.includes('try again after 1 hour') || text.includes('Too Many Requests'))) {
+            if (activeApp.isDefault && currentUserId && (res.status === 429 || text.includes('try again after 1 hour') || text.includes('Too Many Requests'))) {
               rateLimitedFetchVideoUsers.set(currentUserId, Date.now() + 45 * 60 * 1000);
             }
             break;
@@ -564,7 +610,7 @@ async function dishaGet(
         }
 
         if (!res.ok) {
-          throw new Error(`Disha API HTTP ${res.status}`);
+          throw new Error(`${activeApp.name} API HTTP ${res.status}`);
         }
 
         const json = JSON.parse(text);
@@ -577,7 +623,7 @@ async function dishaGet(
           if (!isSingleUseVideoEndpoint || isFreshVideoDetailPayload(json)) {
             const effectiveTtl = isSingleUseVideoEndpoint ? Math.min(ttlMs, 20 * 60 * 1000) : ttlMs;
             dishaResponseCache.set(cacheKey, { data: json, expiresAt: Date.now() + effectiveTtl });
-            if (canUseVaultFallback) {
+            if (canUseDiskVault) {
               if (lastKnownGoodCache.size > 1500) {
                 const oldestKey = lastKnownGoodCache.keys().next().value;
                 if (oldestKey) lastKnownGoodCache.delete(oldestKey);
@@ -590,7 +636,7 @@ async function dishaGet(
         return json;
       } catch (err) {
         if (attempt === maxAttempts) {
-          if (canUseVaultFallback) {
+          if (canUseDiskVault) {
             const fallback = lastKnownGoodCache.get(cacheKey);
             if (fallback) return fallback;
           }
@@ -600,11 +646,11 @@ async function dishaGet(
       }
     }
 
-    if (canUseVaultFallback) {
+    if (canUseDiskVault) {
       const fallback = lastKnownGoodCache.get(cacheKey);
       if (fallback) return fallback;
     }
-    throw new Error('Disha server busy, please retry in a moment.');
+    throw new Error(`${activeApp.name} server busy, please retry in a moment.`);
   };
 
   const promise = laneQueues[lane]
@@ -626,9 +672,9 @@ async function dishaFolderContents(
   ttlMs = 300000
 ): Promise<any> {
   const effCourseId = resolveEffectiveCourseId(courseId);
-  // Map Batch 86's empty placeholder notes folder (158519) to Batch 62's populated Crash Course Subjectwise Notes folder (167416)
-  const effParentId = effCourseId === '62' && String(parentId) === '158519' ? '167416' : String(parentId);
-  const owner = !token || !userId ? await getBatchOwnerCreds(effCourseId) : null;
+  // Map Batch 86's empty placeholder notes folder (158519) to Batch 62's populated Crash Course Subjectwise Notes folder (167416) — Disha only
+  const effParentId = isDefaultApp() && effCourseId === '62' && String(parentId) === '158519' ? '167416' : String(parentId);
+  const owner = isDefaultApp() && (!token || !userId) ? await getBatchOwnerCreds(effCourseId) : null;
   const effToken = token || owner?.token;
   const effUserId = userId || owner?.userId;
 
@@ -1095,10 +1141,39 @@ app.use((req, res, next) => {
     cleanPathname === '/api/disha/resolve-raw' ||
     cleanPathname === '/api/disha/pdf' ||
     cleanPathname === '/api/disha/live' ||
+    cleanPathname === '/api/disha/testseries' ||
+    cleanPathname === '/api/disha/testseries/exams' ||
+    cleanPathname === '/api/disha/testseries/subjects' ||
+    cleanPathname === '/api/disha/testseries/titles' ||
+    cleanPathname === '/api/disha/testseries/questions' ||
     cleanPathname === '/api/disha/download-prepare' ||
     cleanPathname === '/api/disha/download-status' ||
     cleanPathname === '/api/disha/download-cancel' ||
     cleanPathname === '/api/disha/login';
+
+  const isGuestAllowedRoute =
+    cleanPathname === '/api/disha/login' ||
+    cleanPathname === '/api/disha/batches' ||
+    cleanPathname === '/api/disha/testseries' ||
+    cleanPathname.startsWith('/api/disha/testseries/');
+
+  const rawAppId = String(
+    req.headers['x-app-id'] ||
+      parsed.searchParams.get('appId') ||
+      (req.body && typeof req.body === 'object' ? (req.body as any).appId : '') ||
+      ''
+  ).trim();
+  const resolvedApp = getAppEntryById(rawAppId);
+  if (rawAppId && !resolvedApp) {
+    if (cleanPathname.startsWith('/api/disha/') || cleanPathname === '/api/public/disha-record') {
+      res.status(400).json({
+        success: false,
+        error: 'Unknown coaching app selected. Please choose a valid app.',
+      });
+      return;
+    }
+  }
+  const activeAppEntry = resolvedApp || getAppEntryById('default')!;
 
   if (isProtectedJsonRoute) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -1108,7 +1183,7 @@ app.use((req, res, next) => {
     if (secFetchMode === 'navigate') {
       res.status(403).json({
         success: false,
-        error: 'Direct API inspection is disabled by GB STUDY Anti-Theft Shield.',
+        error: 'Direct API inspection is disabled by hrrydoc Shield.',
       });
       return;
     }
@@ -1120,7 +1195,7 @@ app.use((req, res, next) => {
     if (!nonce || nonce.length < 6 || !sig || computeGbShieldSig(cleanPathname, nonce) !== sig) {
       res.status(403).json({
         success: false,
-        error: 'Unauthorized API access blocked by GB STUDY Cryptographic Shield.',
+        error: 'Unauthorized API access blocked by hrrydoc Shield.',
       });
       return;
     }
@@ -1130,14 +1205,14 @@ app.use((req, res, next) => {
       (req as any).gbSlot = Math.min(TOTAL_LOAD_SLOTS, Math.max(1, Math.floor(rawSlot)));
     }
 
-    if (cleanPathname !== '/api/disha/login') {
+    if (!isGuestAllowedRoute && activeAppEntry.id !== 'eduteria' && activeAppEntry.id !== 'futurekul') {
       const reqUid = String(req.headers['x-disha-userid'] || '').trim();
       const reqTok = String(req.headers['x-disha-token'] || '').trim();
       if (!reqUid || reqTok.length < 20) {
         res.status(401).json({
           success: false,
           loginRequired: true,
-          error: 'Please sign in with your Disha account to continue.',
+          error: `Please sign in with your ${activeAppEntry.name} account to continue.`,
         });
         return;
       }
@@ -1156,7 +1231,28 @@ app.use((req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   }
 
-  next();
+  runWithAppContext(activeAppEntry, () => next());
+});
+
+// 0. Public Multi-App Appx Catalog Endpoint (Disha Online Classes always first as id: 'default')
+app.get('/api/apps', (req, res) => {
+  const singleId = String(req.query.id || '').trim();
+  if (singleId) {
+    const entry = getAppEntryById(singleId);
+    if (!entry) {
+      res.status(404).json({ success: false, error: 'App not found' });
+      return;
+    }
+    res.json({ success: true, item: formatPublicAppItem(entry) });
+    return;
+  }
+
+  const q = String(req.query.q || '').trim();
+  const offset = Number(req.query.offset || 0);
+  const limit = Number(req.query.limit || 48);
+  const onlyActive = String(req.query.onlyActive || '').trim() === '1' || String(req.query.onlyActive || '').trim() === 'true';
+
+  res.json(searchAppCatalog({ q, offset, limit, onlyActive }));
 });
 
 const TOTAL_LOAD_SLOTS = 4;
@@ -1248,13 +1344,14 @@ app.get('/api/public/disha-owner', (_req, res) => {
   });
 });
 
-// 2a. Server-side Disha Login Proxy (Keeps upstream Disha API URL 100% hidden from browser bundle)
+// 2a. Server-side Multi-App Login Proxy (Keeps upstream API URL hidden from browser bundle)
 app.post('/api/disha/login', async (req, res) => {
   try {
     if (!checkRateLimit(getClientIp(req), 'auth', 20)) {
       res.status(429).json({ success: false, error: 'Too many login attempts. Please wait a minute.' });
       return;
     }
+    const activeApp = getActiveAppContext();
     const { email, password } = req.body || {};
     if (
       typeof email !== 'string' ||
@@ -1270,7 +1367,7 @@ app.post('/api/disha/login', async (req, res) => {
     const form = new FormData();
     form.append('email', email.trim());
     form.append('password', password);
-    const upRes = await fetch(`${DISHA_API}/post/userLogin?extra_details=0`, {
+    const upRes = await fetch(`${activeApp.apiBase}/post/userLogin?extra_details=0`, {
       method: 'POST',
       headers: buildDishaHeaders(),
       body: form,
@@ -1279,7 +1376,7 @@ app.post('/api/disha/login', async (req, res) => {
     if (!json || Number(json.status) !== 200 || !json.data?.token) {
       res.status(401).json({
         success: false,
-        error: json?.message || 'Login failed. Check your mobile/email and password.',
+        error: json?.message || `Login failed on ${activeApp.name}. Check your mobile/email and password.`,
       });
       return;
     }
@@ -1297,7 +1394,7 @@ app.post('/api/disha/login', async (req, res) => {
   }
 });
 
-// 2b. Disha Token Verification Endpoint (Validates token with Disha API without storing/pooling credentials globally)
+// 2b. Multi-App Token Verification Endpoint (Validates token against active app API)
 app.post('/api/public/disha-record', async (req, res) => {
   if (!checkRateLimit(getClientIp(req), 'auth', 20)) {
     res.status(429).json({
@@ -1308,22 +1405,29 @@ app.post('/api/public/disha-record', async (req, res) => {
     return;
   }
 
+  const activeApp = getActiveAppContext();
   const { userId, token, name } = req.body || {};
   const cleanUid = String(userId || '').trim();
   const cleanTok = String(token || '').trim();
 
-  if (!cleanUid || cleanUid.length > 40 || !cleanTok || cleanTok.length < 25 || POOL_USER_IDS.has(cleanUid)) {
+  if (
+    !cleanUid ||
+    cleanUid.length > 40 ||
+    !cleanTok ||
+    cleanTok.length < 25 ||
+    (activeApp.isDefault && POOL_USER_IDS.has(cleanUid))
+  ) {
     res.status(400).json({
       ok: false,
       success: false,
-      error: 'Please enter a valid Disha User ID and JWT Token.',
+      error: `Please enter a valid ${activeApp.name} User ID and JWT Token.`,
     });
     return;
   }
 
   try {
     const verifyRes = await fetch(
-      `${DISHA_API}/get/mycourse?userid=${encodeURIComponent(cleanUid)}&start=0&folder_wise_course=1`,
+      `${activeApp.apiBase}/get/mycourse?userid=${encodeURIComponent(cleanUid)}&start=0&folder_wise_course=1`,
       {
         headers: buildDishaHeaders(cleanTok, cleanUid),
       }
@@ -1332,8 +1436,8 @@ app.post('/api/public/disha-record', async (req, res) => {
       res.status(400).json({
         ok: false,
         success: false,
-        error: 'Invalid Disha token rejected by GB STUDY Shield',
-        message: 'Invalid Disha token rejected by GB STUDY Shield',
+        error: `Invalid ${activeApp.name} token rejected`,
+        message: `Invalid ${activeApp.name} token rejected`,
       });
       return;
     }
@@ -1342,8 +1446,8 @@ app.post('/api/public/disha-record', async (req, res) => {
       res.status(400).json({
         ok: false,
         success: false,
-        error: 'Unverified Disha token rejected by GB STUDY Shield',
-        message: 'Unverified Disha token rejected by GB STUDY Shield',
+        error: `Unverified ${activeApp.name} token rejected`,
+        message: `Unverified ${activeApp.name} token rejected`,
       });
       return;
     }
@@ -1366,43 +1470,152 @@ app.post('/api/public/disha-record', async (req, res) => {
   }
 });
 
-// 3. Disha Batches (All 25 real Disha batches with exact official names and thumbnails)
-app.get('/api/disha/batches', async (_req, res) => {
+// 3. Multi-App Batches (Disha preserves native catalog + all other Appx apps query their own API host & enrolled courses)
+app.get('/api/disha/batches', async (req, res) => {
+  const activeApp = getActiveAppContext();
+  if (isEduTeriaApp()) {
+    try {
+      const batches = await getEduTeriaBatches();
+      res.json({ success: true, count: batches.length, batches, data: batches });
+    } catch (err: any) {
+      res.status(502).json({ success: false, error: err?.message || 'Unable to load Edu Teria batches' });
+    }
+    return;
+  }
+  if (isFuturekulApp()) {
+    try {
+      const batches = await getFuturekulBatches();
+      res.json({ success: true, count: batches.length, batches, data: batches });
+    } catch (err: any) {
+      res.status(502).json({ success: false, error: err?.message || 'Unable to load Futurekul batches' });
+    }
+    return;
+  }
+  const custom = sanitizeCustomCreds(
+    req.headers['x-disha-token'] as string,
+    req.headers['x-disha-userid'] as string
+  );
+
+  const mapRawCourse = (b: any, enrolledIds: Set<string>) => {
+    const rawThumb = String(b.course_thumbnail || b.thumbnail || '').trim();
+    const validThumb = /^https?:\/\//i.test(rawThumb)
+      ? rawThumb
+      : rawThumb.startsWith('//')
+      ? `https:${rawThumb}`
+      : '';
+    const id = String(b.id || b.course_id || '');
+    const numericPrice = Number(b.price ?? 0);
+    const isFree =
+      !Number.isNaN(numericPrice) && numericPrice === 0 ||
+      String(b.price ?? '').trim() === '0' ||
+      String(b.free_flag ?? '0') === '1';
+    const isEnrolled = enrolledIds.has(id) || Number(b.is_paid ?? 0) === 1;
+    return {
+      id,
+      name: String(b.course_name || b.name || b.title || '').trim(),
+      thumbnail: validThumb || '/assets/aistudio/hrry-logo_20a2e5c1.png',
+      description: b.course_description || '',
+      price: b.price ?? '',
+      mrp: b.mrp ?? '',
+      validity: b.validity || '12 Months',
+      startDate: b.start_date || '',
+      endDate: b.end_date || '',
+      folderWiseCourse:
+        b.folder_wise_course !== undefined
+          ? Number(b.folder_wise_course) === 1
+          : activeApp.isDefault,
+      videosCount: Number(b.video_count ?? b.videos_count ?? b.total_videos ?? 0) || 0,
+      pdfsCount: Number(b.pdf_count ?? b.files_count ?? b.total_pdfs ?? 0) || 0,
+      isEnrolled,
+      isFree,
+      isUnlocked: activeApp.isDefault ? true : (isEnrolled || isFree),
+    };
+  };
+
   try {
-    const allJson = await dishaGet(
-      '/get/courselistnewv2?exam_name=&start=-1&userid=0',
-      undefined,
-      undefined,
+    const enrolledIds = new Set<string>();
+    let myCourseRows: any[] = [];
+    if (custom.token && custom.userId) {
+      const myJson = await dishaGet(
+        `/get/mycourse?userid=${encodeURIComponent(custom.userId)}&start=0&folder_wise_course=1`,
+        custom.token,
+        custom.userId,
+        45000,
+        false
+      ).catch(() => ({ data: [] }));
+      myCourseRows = Array.isArray(myJson?.data) ? myJson.data : [];
+
+      if (!activeApp.isDefault) {
+        const myClassicJson = await dishaGet(
+          `/get/mycourse?userid=${encodeURIComponent(custom.userId)}&start=0&folder_wise_course=0`,
+          custom.token,
+          custom.userId,
+          45000,
+          false
+        ).catch(() => ({ data: [] }));
+        const classicRows = Array.isArray(myClassicJson?.data) ? myClassicJson.data : [];
+        if (classicRows.length > 0) {
+          const seenMy = new Set(myCourseRows.map((x: any) => String(x?.id || x?.course_id || '')));
+          for (const cr of classicRows) {
+            const cid = String(cr?.id || cr?.course_id || '');
+            if (cid && !seenMy.has(cid)) {
+              seenMy.add(cid);
+              myCourseRows.push(cr);
+            }
+          }
+        }
+        if (myCourseRows.length === 0) {
+          const myPlainJson = await dishaGet(
+            `/get/mycourse?userid=${encodeURIComponent(custom.userId)}&start=0`,
+            custom.token,
+            custom.userId,
+            45000,
+            false
+          ).catch(() => ({ data: [] }));
+          myCourseRows = Array.isArray(myPlainJson?.data) ? myPlainJson.data : [];
+        }
+      }
+
+      for (const mc of myCourseRows) {
+        const mcId = String(mc?.id || mc?.course_id || '').trim();
+        if (mcId) enrolledIds.add(mcId);
+      }
+    }
+
+    let allJson = await dishaGet(
+      `/get/courselistnewv2?exam_name=&start=-1&userid=${encodeURIComponent(custom.userId || '0')}`,
+      custom.token,
+      custom.userId,
       60000
     ).catch(() => ({ data: [] }));
 
-    const rawList = Array.isArray(allJson?.data) ? allJson.data : [];
+    let rawList = Array.isArray(allJson?.data) ? allJson.data : [];
+    if (rawList.length === 0 && !activeApp.isDefault) {
+      const fallbackJson = await dishaGet(
+        '/get/courselist?start=-1',
+        custom.token,
+        custom.userId,
+        60000,
+        false
+      ).catch(() => ({ data: [] }));
+      rawList = Array.isArray(fallbackJson?.data) ? fallbackJson.data : [];
+    }
+
     const catalogList = rawList
-      .filter((b: any) => String(b?.type || 'COURSE').toUpperCase() === 'COURSE' && b?.id)
-      .map((b: any) => {
-        const rawThumb = String(b.course_thumbnail || b.thumbnail || '').trim();
-        const validThumb = /^https?:\/\//i.test(rawThumb)
-          ? rawThumb
-          : rawThumb.startsWith('//')
-          ? `https:${rawThumb}`
-          : '';
-        return {
-          id: String(b.id),
-          name: String(b.course_name || b.name || '').trim(),
-          thumbnail: validThumb || '/assets/aistudio/hrry-logo_20a2e5c1.png',
-          description: b.course_description || '',
-          price: b.price ?? '',
-          mrp: b.mrp ?? '',
-          validity: b.validity || '12 Months',
-          startDate: b.start_date || '',
-          endDate: b.end_date || '',
-          folderWiseCourse: Number(b.folder_wise_course ?? 1) === 1,
-        };
-      });
+      .filter((b: any) => String(b?.type || 'COURSE').toUpperCase() === 'COURSE' && (b?.id || b?.course_id))
+      .map((b: any) => mapRawCourse(b, enrolledIds));
+
+    const myMapped = myCourseRows
+      .filter((b: any) => b?.id || b?.course_id)
+      .map((b: any) => ({ ...mapRawCourse(b, enrolledIds), isEnrolled: true, isUnlocked: true }));
 
     const seen = new Set<string>();
     const merged: any[] = [];
-    for (const item of [...catalogList, ...BUILTIN_BATCH_CATALOG]) {
+    const sourceItems = activeApp.isDefault
+      ? [...myMapped, ...catalogList, ...BUILTIN_BATCH_CATALOG.map((b) => ({ ...b, isEnrolled: enrolledIds.has(String(b.id)), isFree: Number(b.price ?? 0) === 0, isUnlocked: true }))]
+      : [...myMapped, ...catalogList];
+
+    for (const item of sourceItems) {
       if (!item.id || seen.has(item.id)) continue;
       seen.add(item.id);
       merged.push(item);
@@ -1410,16 +1623,589 @@ app.get('/api/disha/batches', async (_req, res) => {
 
     res.json({ success: true, count: merged.length, batches: merged, data: merged });
   } catch {
-    res.json({
-      success: true,
-      count: BUILTIN_BATCH_CATALOG.length,
-      batches: [...BUILTIN_BATCH_CATALOG],
-      data: [...BUILTIN_BATCH_CATALOG],
-    });
+    if (activeApp.isDefault) {
+      const fallback = BUILTIN_BATCH_CATALOG.map((b) => ({
+        ...b,
+        isEnrolled: false,
+        isFree: Number(b.price ?? 0) === 0,
+        isUnlocked: true,
+      }));
+      res.json({
+        success: true,
+        count: fallback.length,
+        batches: fallback,
+        data: fallback,
+      });
+      return;
+    }
+    res.json({ success: true, count: 0, batches: [], data: [] });
   }
 });
 
-// 4. Disha Subjects (Calls folder_contentsv3 with batch owner credentials + supports sibling Crash Course trees for 88 & 91)
+// 3b. Multi-App Test Series Routes
+function normalizeTestSeriesListItem(item: any) {
+  const id = String(item?.id || item?.test_series_id || item?.testseries_id || '').trim();
+  const title = String(item?.title || item?.name || item?.test_series_name || 'Test Series').trim();
+  const rawThumb = String(item?.logo || item?.image || item?.thumbnail || '').trim();
+  const logo = /^https?:\/\//i.test(rawThumb) ? rawThumb : rawThumb.startsWith('//') ? `https:${rawThumb}` : '';
+  const priceNum = Number(item?.price ?? item?.offer_price ?? 0);
+  const isFree = String(item?.free_flag ?? item?.is_free ?? '') === '1' || priceNum === 0;
+  const exam = String(item?.exam || item?.exam_name || item?.category || 'General').trim() || 'General';
+  const isPurchased = Number(item?.is_paid ?? item?.is_purchased ?? 0) === 1 || isFree;
+  const totalFreeTests = Number(item?.free_test ?? item?.freetest ?? item?.total_free_test ?? 0);
+  const totalPdfs = Number(item?.pdf_count ?? item?.total_pdf ?? item?.total_pdfs ?? 0);
+  return {
+    id,
+    title,
+    logo,
+    exam,
+    price: item?.price ?? 0,
+    mrp: item?.mrp ?? item?.offer_price ?? item?.price ?? 0,
+    isFree,
+    isPurchased,
+    isUnlocked: isFree || isPurchased,
+    totalTests: Number(item?.total_test ?? item?.totaltest ?? item?.test_count ?? 0),
+    totalFreeTests,
+    totalPdfs,
+    freeTests: totalFreeTests,
+    pdfCount: totalPdfs,
+  };
+}
+
+app.get('/api/disha/testseries', async (req, res) => {
+  try {
+    if (isEduTeriaApp() || isFuturekulApp()) {
+      res.json({ success: true, items: [], data: [] });
+      return;
+    }
+    const search = String(req.query.q || req.query.search || '').trim();
+    const custom = sanitizeCustomCreds(
+      req.headers['x-disha-token'] as string,
+      req.headers['x-disha-userid'] as string
+    );
+    const endpoints = [
+      `/get/test_series?start=-1&search=${encodeURIComponent(search)}`,
+      `/get/testseries_list?start=-1&search=${encodeURIComponent(search)}`,
+      `/get/my_test_series?userid=${encodeURIComponent(custom.userId || '0')}&start=-1`,
+    ];
+    let rows: any[] = [];
+    for (const ep of endpoints) {
+      const json = await dishaGet(ep, custom.token, custom.userId, 60000, false).catch(() => null);
+      if (Array.isArray(json?.data) && json.data.length > 0) {
+        rows = json.data;
+        break;
+      }
+    }
+    const seen = new Set<string>();
+    const items = rows
+      .map(normalizeTestSeriesListItem)
+      .filter((x) => {
+        if (!x.id || seen.has(x.id)) return false;
+        seen.add(x.id);
+        return true;
+      });
+    res.json({ success: true, count: items.length, items, data: items });
+  } catch (err: any) {
+    res.json({ success: true, count: 0, items: [], data: [], error: err?.message || '' });
+  }
+});
+
+app.get('/api/disha/testseries/exams', async (req, res) => {
+  try {
+    const custom = sanitizeCustomCreds(
+      req.headers['x-disha-token'] as string,
+      req.headers['x-disha-userid'] as string
+    );
+    const json = await dishaGet('/get/exam_list', custom.token, custom.userId, 120000, false).catch(() => null);
+    const raw = Array.isArray(json?.data) ? json.data : [];
+    const exams = raw
+      .map((x: any) => ({
+        name: String(x?.exam_name || x?.exam || x?.name || x?.title || '').trim(),
+        count: Number(x?.count ?? x?.total ?? 0),
+      }))
+      .filter((x: any) => Boolean(x.name));
+    res.json({ success: true, items: exams, data: exams });
+  } catch {
+    res.json({ success: true, items: [], data: [] });
+  }
+});
+
+app.get('/api/disha/testseries/subjects', async (req, res) => {
+  try {
+    const testSeriesId = String(req.query.testSeriesId || req.query.testseriesid || '').trim();
+    if (!testSeriesId) {
+      res.status(400).json({ success: false, error: 'testSeriesId required' });
+      return;
+    }
+    const custom = sanitizeCustomCreds(
+      req.headers['x-disha-token'] as string,
+      req.headers['x-disha-userid'] as string
+    );
+    const endpoints = [
+      `/get/testseries_subjects?testseries_id=${encodeURIComponent(testSeriesId)}`,
+      `/get/test_series_subjects?test_series_id=${encodeURIComponent(testSeriesId)}`,
+    ];
+    let rows: any[] = [];
+    for (const ep of endpoints) {
+      const json = await dishaGet(ep, custom.token, custom.userId, 60000, false).catch(() => null);
+      if (Array.isArray(json?.data) && json.data.length > 0) {
+        rows = json.data;
+        break;
+      }
+    }
+    const items = rows
+      .map((x: any) => ({
+        id: String(x?.subjectid || x?.subject_id || x?.id || '-1'),
+        name: String(x?.subject_name || x?.name || x?.title || 'Subject').trim(),
+        isFree: String(x?.is_free ?? x?.free_flag ?? '0') === '1',
+        testCount: Number(x?.test_count ?? x?.total_test ?? 0),
+      }))
+      .filter((x) => Boolean(x.name));
+    res.json({ success: true, items, data: items });
+  } catch {
+    res.json({ success: true, items: [], data: [] });
+  }
+});
+
+app.get('/api/disha/testseries/titles', async (req, res) => {
+  try {
+    const testSeriesId = String(req.query.testSeriesId || req.query.testseriesid || '').trim();
+    const subjectId = String(req.query.subjectId || req.query.subject_id || '-1').trim();
+    if (!testSeriesId) {
+      res.status(400).json({ success: false, error: 'testSeriesId required' });
+      return;
+    }
+    const custom = sanitizeCustomCreds(
+      req.headers['x-disha-token'] as string,
+      req.headers['x-disha-userid'] as string
+    );
+    const endpoints = [
+      `/get/test_titlev2?testseriesid=${encodeURIComponent(testSeriesId)}&subject_id=${encodeURIComponent(subjectId)}&start=-1`,
+      `/get/test_title?testseriesid=${encodeURIComponent(testSeriesId)}&subject_id=${encodeURIComponent(subjectId)}&start=-1`,
+      `/get/test_titlev2?testseriesid=${encodeURIComponent(testSeriesId)}&start=-1`,
+    ];
+    let payload: any = null;
+    for (const ep of endpoints) {
+      const json = await dishaGet(ep, custom.token, custom.userId, 60000, false).catch(() => null);
+      if (json && (Array.isArray(json?.test_titles) || Array.isArray(json?.data) || Array.isArray(json?.pdf_titles))) {
+        payload = json;
+        break;
+      }
+    }
+
+    const rawTests = Array.isArray(payload?.test_titles)
+      ? payload.test_titles
+      : Array.isArray(payload?.data)
+      ? payload.data
+      : [];
+    const rawPdfs = Array.isArray(payload?.pdf_titles)
+      ? payload.pdf_titles
+      : Array.isArray(payload?.test_pdf)
+      ? payload.test_pdf
+      : [];
+    const rawSubjective = Array.isArray(payload?.subjective_titles)
+      ? payload.subjective_titles
+      : Array.isArray(payload?.test_subjective)
+      ? payload.test_subjective
+      : [];
+
+    const mapPdf = (p: any) => {
+      const rawUrl = decryptDishaField(p?.pdf_link || p?.file_link || p?.url || '');
+      const pdfUrl = rawUrl && isAllowedMediaUrl(rawUrl) ? `/api/disha/pdf-file?u=${encodeURIComponent(rawUrl)}` : '';
+      return {
+        id: String(p?.id || ''),
+        title: String(p?.title || p?.name || 'Test PDF').trim(),
+        pdfUrl,
+        isFree: String(p?.free_flag ?? p?.is_free ?? '1') === '1',
+      };
+    };
+
+    const tests = rawTests
+      .map((t: any) => {
+        const rawPdf = decryptDishaField(t?.test_questions_pdf || t?.pdf_link || '');
+        const rawSolPdf = decryptDishaField(t?.test_solutions_pdf || t?.solution_pdf || t?.pdf_link2 || '');
+        const pdfUrl = rawPdf && isAllowedMediaUrl(rawPdf) ? `/api/disha/pdf-file?u=${encodeURIComponent(rawPdf)}` : '';
+        const solutionPdfUrl = rawSolPdf && isAllowedMediaUrl(rawSolPdf) ? `/api/disha/pdf-file?u=${encodeURIComponent(rawSolPdf)}` : '';
+        const qCount = Number(t?.questions || t?.total_questions || 0);
+        return {
+          id: String(t?.id || t?.test_id || ''),
+          title: String(t?.title || t?.test_title || t?.name || 'Mock Test').trim(),
+          durationMinutes: Number(t?.time || t?.duration || t?.total_time || 30) || 30,
+          totalQuestions: qCount,
+          questionCount: qCount,
+          totalMarks: Number(t?.marks || t?.total_marks || 0),
+          positiveMarks: Number(t?.positive_marks ?? 1) || 1,
+          negativeMarks: Number(t?.negative_marks ?? 0) || 0,
+          isFree: String(t?.free_flag ?? t?.is_free ?? '0') === '1',
+          isLocked: String(t?.is_paid ?? '0') === '1' && String(t?.free_flag ?? '0') !== '1',
+          pdfUrl,
+          solutionPdfUrl,
+        };
+      })
+      .filter((t: any) => Boolean(t.id));
+
+    const pdfs = rawPdfs.map(mapPdf).filter((p: any) => Boolean(p.id || p.pdfUrl));
+    const subjective = rawSubjective.map(mapPdf).filter((p: any) => Boolean(p.id || p.pdfUrl));
+
+    res.json({ success: true, tests, pdfs, subjective });
+  } catch {
+    res.json({ success: true, tests: [], pdfs: [], subjective: [] });
+  }
+});
+
+app.get('/api/disha/testseries/questions', async (req, res) => {
+  try {
+    const testSeriesId = String(req.query.testSeriesId || req.query.testseriesid || '').trim();
+    const subjectId = String(req.query.subjectId || req.query.subject_id || '-1').trim();
+    const testId = String(req.query.testId || req.query.testid || '').trim();
+    if (!testId) {
+      res.status(400).json({ success: false, error: 'testId required' });
+      return;
+    }
+    const custom = sanitizeCustomCreds(
+      req.headers['x-disha-token'] as string,
+      req.headers['x-disha-userid'] as string
+    );
+
+    const detailEndpoints = [
+      `/get/test_title_by_id?testseriesid=${encodeURIComponent(testSeriesId)}&subject_id=${encodeURIComponent(subjectId)}&id=${encodeURIComponent(testId)}`,
+      `/get/test_title_by_id?id=${encodeURIComponent(testId)}`,
+      ...(testSeriesId
+        ? [
+            `/get/test_titlev2?testseriesid=${encodeURIComponent(testSeriesId)}&subject_id=${encodeURIComponent(subjectId)}&start=-1`,
+            `/get/test_titlev2?testseriesid=${encodeURIComponent(testSeriesId)}&start=-1`,
+          ]
+        : []),
+    ];
+
+    const extractQuestionsFromUrl = async (rawCandidate: unknown): Promise<any[]> => {
+      const qUrlCandidate = decryptDishaField(rawCandidate);
+      if (!qUrlCandidate || !isAllowedMediaUrl(qUrlCandidate)) return [];
+      const qRes = await fetch(qUrlCandidate, {
+        headers: { 'User-Agent': BROWSER_UA },
+        signal: AbortSignal.timeout(15000),
+      }).catch(() => null);
+      if (!qRes || !qRes.ok) return [];
+      const parsedQ: any = await qRes.json().catch(() => null);
+      return Array.isArray(parsedQ)
+        ? parsedQ
+        : Array.isArray(parsedQ?.data)
+        ? parsedQ.data
+        : Array.isArray(parsedQ?.questions)
+        ? parsedQ.questions
+        : [];
+    };
+
+    let rawQuestions: any[] = [];
+    let durationMinutes = 30;
+    for (const ep of detailEndpoints) {
+      const json = await dishaGet(ep, custom.token, custom.userId, 120000, false).catch(() => null);
+      if (!json) continue;
+      let dataObj: any = json?.data || json;
+      if (Array.isArray(json?.test_titles)) {
+        dataObj = json.test_titles.find((t: any) => String(t?.id || t?.test_id || '') === testId) || null;
+      } else if (Array.isArray(json?.data)) {
+        dataObj = json.data.find((t: any) => String(t?.id || t?.test_id || '') === testId) || null;
+      }
+      if (!dataObj) continue;
+
+      if (dataObj?.time || dataObj?.duration) {
+        durationMinutes = Number(dataObj.time || dataObj.duration) || 30;
+      }
+
+      const urlCandidates = [
+        dataObj?.test_questions_url,
+        dataObj?.questions_url,
+        dataObj?.test_questions_url_2,
+      ];
+      for (const cand of urlCandidates) {
+        if (!cand) continue;
+        const list = await extractQuestionsFromUrl(cand);
+        if (list.length > 0) {
+          rawQuestions = list;
+          break;
+        }
+      }
+      if (rawQuestions.length > 0) break;
+
+      if (Array.isArray(dataObj?.questions) && dataObj.questions.length > 0) {
+        rawQuestions = dataObj.questions;
+        break;
+      }
+    }
+
+    const extractImgUrls = (...vals: any[]): string[] => {
+      const out: string[] = [];
+      for (const val of vals) {
+        if (!val) continue;
+        if (Array.isArray(val)) {
+          for (const u of val) {
+            const s = decryptDishaField(u) || String(u || '').trim();
+            if (/^https?:\/\//i.test(s) && !out.includes(s)) out.push(s);
+          }
+        } else {
+          const s = decryptDishaField(val) || String(val).trim();
+          if (/^https?:\/\//i.test(s) && !out.includes(s)) out.push(s);
+        }
+      }
+      return out;
+    };
+
+    const stripTestHtml = (val: unknown): string => {
+      const raw = String(val ?? '');
+      if (!raw) return '';
+      if (!/[<&]/.test(raw)) return raw.trim();
+      return raw
+        .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#0?39;/gi, "'")
+        .replace(/&#(\d+);/g, (_, n) => {
+          const code = Number(n);
+          return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+        })
+        .replace(/\r/g, '')
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+    };
+
+    const labels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    const questions = rawQuestions
+      .filter((q: any) => String(q?.deleted ?? '0') !== '1')
+      .map((q: any, idx: number) => {
+        const rawOptionSlots = [
+          { text: q?.option_1, img: q?.option_image_1 },
+          { text: q?.option_2, img: q?.option_image_2 },
+          { text: q?.option_3, img: q?.option_image_3 },
+          { text: q?.option_4, img: q?.option_image_4 },
+          { text: q?.option_5, img: q?.option_image_5 },
+          { text: q?.option_6, img: q?.option_image_6 },
+        ]
+          .map((o) => ({ text: stripTestHtml(o.text), images: extractImgUrls(o.img) }))
+          .filter((o) => o.text !== '' || o.images.length > 0);
+
+        const fallbackArr = Array.isArray(q?.options) ? q.options : [];
+        const options = rawOptionSlots.length > 0
+          ? rawOptionSlots.map((o, i) => ({
+              index: i + 1,
+              label: labels[i] || String(i + 1),
+              text: o.text,
+              images: o.images,
+            }))
+          : fallbackArr.map((o: any, i: number) =>
+              typeof o === 'object' && o !== null
+                ? {
+                    index: Number(o.index ?? i + 1),
+                    label: String(o.label || labels[i] || i + 1),
+                    text: stripTestHtml(o.text),
+                    images: extractImgUrls(o.images),
+                  }
+                : {
+                    index: i + 1,
+                    label: labels[i] || String(i + 1),
+                    text: stripTestHtml(o),
+                    images: [],
+                  }
+            );
+
+        const solText = stripTestHtml(q?.solution || q?.solution_text || q?.explanation || '');
+        return {
+          id: String(q?.id || idx + 1),
+          question: stripTestHtml(q?.question || q?.question_text || ''),
+          subjectTitle: String(q?.subject_title || q?.subject_name || '').trim(),
+          images: extractImgUrls(q?.question_image, q?.images, q?.image_link_1, q?.image_link_2, q?.image_link_3),
+          options,
+          answer: Number(q?.answer ?? q?.correct_option ?? 0) || 0,
+          solution: solText,
+          solutionHeading: stripTestHtml(q?.solution_heading || ''),
+          solutionText: solText,
+          solutionImages: extractImgUrls(
+            q?.solution_image,
+            q?.solution_images,
+            q?.solution_image_1,
+            q?.solution_image_2
+          ),
+          positiveMarks: Number(q?.positive_marks ?? 1) || 1,
+          negativeMarks: Number(q?.negative_marks ?? 0) || 0,
+        };
+      });
+
+    res.json({ success: true, durationMinutes, questions });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Unable to load test questions' });
+  }
+});
+
+function parseAppxCount(obj: any, keys: string[]): number {
+  for (const k of keys) {
+    const v = obj?.[k];
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      const n = Number(v);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+  }
+  return 0;
+}
+
+function getFolderVideosCount(obj: any): number {
+  return parseAppxCount(obj, ['videos_count', 'video_count', 'total_videos', 'total_video', 'live_count']);
+}
+
+function getFolderPdfsCount(obj: any): number {
+  return parseAppxCount(obj, ['files_count', 'file_count', 'pdfs_count', 'pdf_count', 'notes_count', 'total_pdfs', 'total_pdf']);
+}
+
+function isFolderItem(x: any): boolean {
+  return String(x?.material_type || '').toUpperCase() === 'FOLDER';
+}
+
+function isDirectMediaItem(x: any): boolean {
+  const t = String(x?.material_type || '').toUpperCase();
+  return t === 'VIDEO' || t === 'PDF' || t === 'IMAGE' || (!t && Boolean(x?.id));
+}
+
+async function fetchClassicSubjectsWithStatus(
+  courseId: string,
+  token?: string,
+  userId?: string
+): Promise<{ items: any[]; authRequired: boolean }> {
+  const endpoints = [
+    `/get/allsubjectfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&start=-1`,
+    `/get/allsubjectfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}`,
+  ];
+  let authRequired = false;
+  for (const ep of endpoints) {
+    try {
+      const json = await dishaGet(ep, token, userId, 60000, false);
+      if (Array.isArray(json?.data) && json.data.length > 0) {
+        return { items: json.data, authRequired: false };
+      }
+      const msg = String(json?.msg || json?.message || '').toLowerCase();
+      if (Number(json?.status) === 401 || msg.includes('invalid token') || msg.includes('unauthorized')) {
+        authRequired = true;
+      }
+    } catch (err: any) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (msg.includes('401') || msg.includes('invalid token') || msg.includes('unauthorized')) {
+        authRequired = true;
+      }
+    }
+  }
+  return { items: [], authRequired };
+}
+
+async function fetchClassicSubjects(courseId: string, token?: string, userId?: string): Promise<any[]> {
+  const res = await fetchClassicSubjectsWithStatus(courseId, token, userId);
+  return res.items;
+}
+
+async function fetchClassicTopics(courseId: string, subjectId: string, token?: string, userId?: string): Promise<any[]> {
+  const endpoints = [
+    `/get/alltopicfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&start=-1`,
+    `/get/alltopicfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}`,
+  ];
+  for (const ep of endpoints) {
+    const json = await dishaGet(ep, token, userId, 60000, false).catch(() => null);
+    if (Array.isArray(json?.data) && json.data.length > 0) return json.data;
+  }
+  return [];
+}
+
+async function fetchClassicLectures(
+  courseId: string,
+  subjectId: string,
+  topicId: string,
+  token?: string,
+  userId?: string
+): Promise<any[]> {
+  const endpoints = [
+    `/get/livecourseclassbycoursesubtopconceptapiv3?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&conceptid=&start=-1`,
+    `/get/livecourseclassbycoursesubtopconceptapiv3?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&conceptid=-1&start=-1`,
+    `/get/livecourseclassbycoursesubtopconceptapiv2?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&start=-1`,
+  ];
+  for (const ep of endpoints) {
+    const json = await dishaGet(ep, token, userId, 60000, false).catch(() => null);
+    if (Array.isArray(json?.data) && json.data.length > 0) return json.data;
+  }
+
+  // Fallback: check concepts layer (allconceptfrmlivecourseclass)
+  const conceptJson = await dishaGet(
+    `/get/allconceptfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&start=-1`,
+    token,
+    userId,
+    60000,
+    false
+  ).catch(() => null);
+  const concepts = Array.isArray(conceptJson?.data) ? conceptJson.data : [];
+  if (concepts.length > 0) {
+    const collected: any[] = [];
+    const results = await Promise.all(
+      concepts.slice(0, 20).map(async (c: any) => {
+        const cid = String(c?.conceptid || c?.id || '').trim();
+        if (!cid) return [];
+        const j = await dishaGet(
+          `/get/livecourseclassbycoursesubtopconceptapiv3?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&conceptid=${encodeURIComponent(cid)}&start=-1`,
+          token,
+          userId,
+          60000,
+          false
+        ).catch(() => null);
+        return Array.isArray(j?.data) ? j.data : [];
+      })
+    );
+    for (const arr of results) collected.push(...arr);
+    if (collected.length > 0) return collected;
+  }
+
+  return [];
+}
+
+async function fetchLiveStatusItems(courseId: string, token?: string, userId?: string): Promise<any[]> {
+  const combined: any[] = [];
+  const seen = new Set<string>();
+  const results = await Promise.all(
+    ['0', '1', '2'].map((st) =>
+      dishaGet(
+        `/get/course_contents_by_live_status?course_id=${encodeURIComponent(courseId)}&start=-1&live_status=${st}`,
+        token,
+        userId,
+        45000,
+        false
+      ).catch(() => null)
+    )
+  );
+  for (const r of results) {
+    const d = r?.data;
+    const lists = Array.isArray(d)
+      ? [d]
+      : [
+          Array.isArray(d?.live) ? d.live : [],
+          Array.isArray(d?.upcoming) ? d.upcoming : [],
+          Array.isArray(d?.recorded) ? d.recorded : [],
+          Array.isArray(d?.completed) ? d.completed : [],
+        ];
+    for (const list of lists) {
+      for (const item of list) {
+        const id = String(item?.id || '');
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        combined.push(item);
+      }
+    }
+  }
+  return combined;
+}
+
+// 4. Subjects (Disha keeps native owner pool + sibling trees; ALL other Appx apps support folder_contentsv3, direct root media, classic allsubjectfrmlivecourseclass, AND live-status fallback)
 app.get('/api/disha/subjects', async (req, res) => {
   try {
     const batchId = String(req.query.batchId || req.query.batch_id || '');
@@ -1428,27 +2214,55 @@ app.get('/api/disha/subjects', async (req, res) => {
       return;
     }
 
-    const sibling = SIBLING_COURSE_MAP[batchId];
+    if (isEduTeriaApp()) {
+      const { subjects, emptyReason } = await getEduTeriaSubjects(batchId);
+      res.json({
+        success: true,
+        batchId,
+        count: subjects.length,
+        isFolderWise: false,
+        emptyReason,
+        subjects,
+        data: subjects,
+      });
+      return;
+    }
+    if (isFuturekulApp()) {
+      const { subjects, emptyReason } = await getFuturekulSubjects(batchId, isAllowedMediaUrl);
+      res.json({
+        success: true,
+        batchId,
+        count: subjects.length,
+        isFolderWise: false,
+        emptyReason,
+        subjects,
+        data: subjects,
+      });
+      return;
+    }
+
+    const custom = sanitizeCustomCreds(
+      req.headers['x-disha-token'] as string,
+      req.headers['x-disha-userid'] as string
+    );
+    const reqToken = isDefaultApp() ? undefined : custom.token;
+    const reqUserId = isDefaultApp() ? undefined : custom.userId;
+
+    const sibling = isDefaultApp() ? SIBLING_COURSE_MAP[batchId] : undefined;
     if (sibling) {
       try {
         const [ccJson, rootHostJson] = await Promise.all([
           dishaFolderContents(sibling.hostCourseId, sibling.crashFolderId),
           dishaFolderContents(sibling.hostCourseId, '-1', undefined, undefined, 1800000),
         ]);
-        const ccFolders = (Array.isArray(ccJson?.data) ? ccJson.data : []).filter(
-          (x: any) => String(x.material_type || '').toUpperCase() === 'FOLDER'
-        );
-        let hostRootFolders = (Array.isArray(rootHostJson?.data) ? rootHostJson.data : []).filter(
-          (x: any) => String(x.material_type || '').toUpperCase() === 'FOLDER'
-        );
+        const ccFolders = (Array.isArray(ccJson?.data) ? ccJson.data : []).filter(isFolderItem);
+        let hostRootFolders = (Array.isArray(rootHostJson?.data) ? rootHostJson.data : []).filter(isFolderItem);
         if (hostRootFolders.length === 1) {
           const innerHost = await dishaFolderContents(
             sibling.hostCourseId,
             String(hostRootFolders[0].id)
           );
-          hostRootFolders = (Array.isArray(innerHost?.data) ? innerHost.data : []).filter(
-            (x: any) => String(x.material_type || '').toUpperCase() === 'FOLDER'
-          );
+          hostRootFolders = (Array.isArray(innerHost?.data) ? innerHost.data : []).filter(isFolderItem);
         }
         const extraFolders = hostRootFolders.filter(
           (f: any) => String(f.id) === sibling.recordedFolderId || String(f.id) === sibling.infoFolderId
@@ -1461,8 +2275,10 @@ app.get('/api/disha/subjects', async (req, res) => {
             name: f.Title || f.title || f.subject_name || f.name || '',
             image: f.thumbnail || f.subject_logo || '',
             parentId: String(f.parent_id ?? '-1'),
+            videosCount: getFolderVideosCount(f),
+            pdfsCount: getFolderPdfsCount(f),
           }));
-          res.json({ success: true, batchId, count: data.length, subjects: data, data });
+          res.json({ success: true, batchId, count: data.length, isFolderWise: true, subjects: data, data });
           return;
         }
       } catch {
@@ -1471,46 +2287,137 @@ app.get('/api/disha/subjects', async (req, res) => {
     }
 
     let folders: any[] = [];
-    const knownHomeId = rootHomeFolderCache.get(batchId);
+    let directMedia: any[] = [];
+    let directMediaParentId = '-1';
+    const knownHomeId = isDefaultApp() ? rootHomeFolderCache.get(batchId) : undefined;
 
     if (knownHomeId) {
-      const innerJson = await dishaFolderContents(batchId, knownHomeId);
+      const innerJson = await dishaFolderContents(batchId, knownHomeId, reqToken, reqUserId);
       const innerItems = Array.isArray(innerJson?.data) ? innerJson.data : [];
-      folders = innerItems.filter((x: any) => String(x.material_type || '').toUpperCase() === 'FOLDER');
+      folders = innerItems.filter(isFolderItem);
+      directMedia = innerItems.filter(isDirectMediaItem);
+      directMediaParentId = knownHomeId;
     }
 
-    if (folders.length === 0) {
-      const rootJson = await dishaFolderContents(batchId, '-1', undefined, undefined, 1800000);
+    if (folders.length === 0 && directMedia.length === 0) {
+      const rootJson = await dishaFolderContents(batchId, '-1', reqToken, reqUserId, 1800000);
       const items = Array.isArray(rootJson?.data) ? rootJson.data : [];
-      folders = items.filter((x: any) => String(x.material_type || '').toUpperCase() === 'FOLDER');
+      folders = items.filter(isFolderItem);
+      directMedia = items.filter(isDirectMediaItem);
+      directMediaParentId = '-1';
 
       if (folders.length === 1 && items.length === 1) {
         const homeFolderId = String(folders[0].id);
-        rootHomeFolderCache.set(batchId, homeFolderId);
-        const innerJson = await dishaFolderContents(batchId, homeFolderId);
+        if (isDefaultApp()) rootHomeFolderCache.set(batchId, homeFolderId);
+        const innerJson = await dishaFolderContents(batchId, homeFolderId, reqToken, reqUserId);
         const innerItems = Array.isArray(innerJson?.data) ? innerJson.data : [];
-        const innerFolders = innerItems.filter((x: any) => String(x.material_type || '').toUpperCase() === 'FOLDER');
-        if (innerFolders.length > 0) {
+        const innerFolders = innerItems.filter(isFolderItem);
+        const innerMedia = innerItems.filter(isDirectMediaItem);
+        if (innerFolders.length > 0 || innerMedia.length > 0) {
           folders = innerFolders;
+          directMedia = innerMedia;
+          directMediaParentId = homeFolderId;
         }
       }
     }
 
-    const data = folders.map((f: any) => ({
+    const data: any[] = folders.map((f: any) => ({
       id: String(f.id),
       title: f.Title || f.title || f.subject_name || f.name || '',
       name: f.Title || f.title || f.subject_name || f.name || '',
       image: f.thumbnail || f.subject_logo || '',
       parentId: String(f.parent_id ?? '-1'),
+      videosCount: getFolderVideosCount(f),
+      pdfsCount: getFolderPdfsCount(f),
     }));
 
-    res.json({ success: true, batchId, count: data.length, subjects: data, data });
+    // Keep direct VIDEO/PDF/IMAGE items placed inside root (-1) or Home folder!
+    if (!isDefaultApp() && directMedia.length > 0) {
+      data.unshift({
+        id: `rootmedia:${directMediaParentId}`,
+        title: 'All Lectures & Notes',
+        name: 'All Lectures & Notes',
+        image: '',
+        parentId: directMediaParentId,
+        videosCount: directMedia.filter((x: any) => String(x.material_type || '').toUpperCase() === 'VIDEO').length,
+        pdfsCount: directMedia.filter((x: any) => String(x.material_type || '').toUpperCase() === 'PDF').length,
+      });
+    }
+
+    if (data.length > 0) {
+      res.json({ success: true, batchId, count: data.length, isFolderWise: true, subjects: data, data });
+      return;
+    }
+
+    // Classic Appx fallback (e.g. Gyan Bindu GS Academy & non-folder courses)
+    if (!isDefaultApp()) {
+      const classicRes = await fetchClassicSubjectsWithStatus(batchId, reqToken, reqUserId);
+      const classicSubjects = classicRes.items;
+      if (classicSubjects.length > 0) {
+        const mapped = classicSubjects
+          .map((s: any) => {
+            const sid = String(s?.subjectid ?? s?.subject_id ?? s?.id ?? '').trim();
+            const name = String(s?.subject_name ?? s?.name ?? s?.title ?? s?.Title ?? 'Subject').trim();
+            if (!sid) return null;
+            return {
+              id: `classic:${sid}`,
+              title: name,
+              name,
+              image: String(s?.subject_logo ?? s?.logo ?? s?.thumbnail ?? '').trim(),
+              parentId: '-1',
+              isFolder: false,
+              videosCount: getFolderVideosCount(s),
+              pdfsCount: getFolderPdfsCount(s),
+            };
+          })
+          .filter(Boolean);
+        if (mapped.length > 0) {
+          res.json({ success: true, batchId, count: mapped.length, isFolderWise: false, subjects: mapped, data: mapped });
+          return;
+        }
+      }
+
+      // Live/recorded flat stream fallback if course exposes no folders or subjects
+      const liveItems = await fetchLiveStatusItems(batchId, reqToken, reqUserId);
+      if (liveItems.length > 0) {
+        const fallback = [
+          {
+            id: 'liveonly:-1',
+            title: 'All Live & Recorded Classes',
+            name: 'All Live & Recorded Classes',
+            image: '',
+            parentId: '-1',
+            isFolder: false,
+            videosCount: liveItems.length,
+            pdfsCount: 0,
+          },
+        ];
+        res.json({ success: true, batchId, count: 1, isFolderWise: false, subjects: fallback, data: fallback });
+        return;
+      }
+
+      if (classicRes.authRequired) {
+        res.json({
+          success: true,
+          batchId,
+          count: 0,
+          isFolderWise: false,
+          authRequired: true,
+          emptyReason: `Sign in with a valid ${getActiveAppContext().name} account to load subjects, videos, and notes inside this course.`,
+          subjects: [],
+          data: [],
+        });
+        return;
+      }
+    }
+
+    res.json({ success: true, batchId, count: 0, isFolderWise: true, subjects: [], data: [] });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to load subjects' });
   }
 });
 
-// 5. Disha Chapters (Uses authenticated folder_contentsv3 so linked folders like Hindi/English/Urdu/Math return all items)
+// 5. Chapters (Supports folder_contentsv3, direct root media, classic alltopicfrmlivecourseclass, and live-status fallback)
 app.get('/api/disha/chapters', async (req, res) => {
   try {
     const batchId = String(req.query.batchId || req.query.batch_id || '');
@@ -1520,20 +2427,122 @@ app.get('/api/disha/chapters', async (req, res) => {
       return;
     }
 
-    const effectiveCourseId = resolveEffectiveCourseId(batchId);
-    const json = await dishaFolderContents(effectiveCourseId, subjectId);
-    const items = Array.isArray(json?.data) ? json.data : [];
-    const folders = items.filter((x: any) => String(x.material_type || '').toUpperCase() === 'FOLDER');
-    const directMedia = items.filter((x: any) => String(x.material_type || '').toUpperCase() !== 'FOLDER');
+    if (isEduTeriaApp()) {
+      const data = await getEduTeriaChapters(batchId, subjectId);
+      res.json({ success: true, batchId, subjectId, count: data.length, isFolderWise: false, chapters: data, data });
+      return;
+    }
+    if (isFuturekulApp()) {
+      const data = await getFuturekulChapters(batchId, subjectId, isAllowedMediaUrl);
+      res.json({ success: true, batchId, subjectId, count: data.length, isFolderWise: false, chapters: data, data });
+      return;
+    }
 
-    const data = folders.map((f: any) => ({
+    const custom = sanitizeCustomCreds(
+      req.headers['x-disha-token'] as string,
+      req.headers['x-disha-userid'] as string
+    );
+    const reqToken = isDefaultApp() ? undefined : custom.token;
+    const reqUserId = isDefaultApp() ? undefined : custom.userId;
+
+    const effectiveCourseId = resolveEffectiveCourseId(batchId);
+
+    // Virtual root media entry -> jump straight to lectures list for that folder
+    if (subjectId.startsWith('rootmedia:')) {
+      const targetParentId = subjectId.slice('rootmedia:'.length) || '-1';
+      let vCount = 0;
+      let pCount = 0;
+      try {
+        const rmJson = await dishaFolderContents(effectiveCourseId, targetParentId, reqToken, reqUserId);
+        const rmItems = Array.isArray(rmJson?.data) ? rmJson.data : [];
+        const rmDirect = rmItems.filter(isDirectMediaItem);
+        vCount = rmDirect.filter((x: any) => String(x.material_type || '').toUpperCase() === 'VIDEO').length;
+        pCount = rmDirect.filter((x: any) => String(x.material_type || '').toUpperCase() === 'PDF').length;
+      } catch {
+        // leave 0 counts if upstream fails
+      }
+      const data = [
+        {
+          id: `rootmedia:${targetParentId}`,
+          title: 'Lectures & Notes',
+          name: 'Lectures & Notes',
+          image: '',
+          parentId: targetParentId,
+          videosCount: vCount,
+          pdfsCount: pCount,
+        },
+      ];
+      res.json({ success: true, batchId, subjectId, count: 1, chapters: data, data });
+      return;
+    }
+
+    // Virtual live-only entry
+    if (subjectId.startsWith('liveonly:')) {
+      const data = [
+        {
+          id: 'liveonly:-1',
+          title: 'Live & Recorded Classes',
+          name: 'Live & Recorded Classes',
+          image: '',
+          parentId: '-1',
+          videosCount: 0,
+          pdfsCount: 0,
+        },
+      ];
+      res.json({ success: true, batchId, subjectId, count: 1, chapters: data, data });
+      return;
+    }
+
+    // Classic Appx subject -> load topics via alltopicfrmlivecourseclass
+    if (subjectId.startsWith('classic:')) {
+      const cleanSid = subjectId.slice('classic:'.length).trim();
+      const topics = await fetchClassicTopics(effectiveCourseId, cleanSid, reqToken, reqUserId);
+      const data = topics
+        .map((t: any) => {
+          const tid = String(t?.topicid ?? t?.topic_id ?? t?.id ?? '').trim();
+          const name = String(t?.topic_name ?? t?.name ?? t?.title ?? t?.Title ?? 'Chapter').trim();
+          if (!tid) return null;
+          return {
+            id: `classic:${cleanSid}:${tid}`,
+            title: name,
+            name,
+            image: String(t?.topic_logo ?? t?.thumbnail ?? '').trim(),
+            parentId: subjectId,
+            videosCount: getFolderVideosCount(t),
+            pdfsCount: getFolderPdfsCount(t),
+          };
+        })
+        .filter(Boolean);
+
+      if (data.length === 0) {
+        data.push({
+          id: `classic:${cleanSid}:-1`,
+          title: 'All Classes & Notes',
+          name: 'All Classes & Notes',
+          image: '',
+          parentId: subjectId,
+          videosCount: 0,
+          pdfsCount: 0,
+        });
+      }
+
+      res.json({ success: true, batchId, subjectId, count: data.length, isFolderWise: false, chapters: data, data });
+      return;
+    }
+
+    const json = await dishaFolderContents(effectiveCourseId, subjectId, reqToken, reqUserId);
+    const items = Array.isArray(json?.data) ? json.data : [];
+    const folders = items.filter(isFolderItem);
+    const directMedia = items.filter(isDirectMediaItem);
+
+    const data: any[] = folders.map((f: any) => ({
       id: String(f.id),
       title: f.Title || f.title || f.topic_name || f.name || '',
       name: f.Title || f.title || f.topic_name || f.name || '',
       image: f.thumbnail || '',
       parentId: String(f.parent_id ?? subjectId),
-      videosCount: Number(f.videos_count ?? 0),
-      pdfsCount: Number(f.files_count ?? f.pdfs_count ?? f.notes_count ?? 0),
+      videosCount: getFolderVideosCount(f),
+      pdfsCount: getFolderPdfsCount(f),
     }));
 
     if (directMedia.length > 0) {
@@ -1548,13 +2557,41 @@ app.get('/api/disha/chapters', async (req, res) => {
       });
     }
 
+    if (data.length === 0 && !isDefaultApp()) {
+      const topics = await fetchClassicTopics(effectiveCourseId, subjectId, reqToken, reqUserId);
+      for (const t of topics) {
+        const tid = String(t?.topicid ?? t?.topic_id ?? t?.id ?? '').trim();
+        if (!tid) continue;
+        data.push({
+          id: `classic:${subjectId}:${tid}`,
+          title: String(t?.topic_name ?? t?.name ?? t?.title ?? 'Chapter').trim(),
+          name: String(t?.topic_name ?? t?.name ?? t?.title ?? 'Chapter').trim(),
+          image: String(t?.topic_logo ?? t?.thumbnail ?? '').trim(),
+          parentId: subjectId,
+          videosCount: getFolderVideosCount(t),
+          pdfsCount: getFolderPdfsCount(t),
+        });
+      }
+      if (data.length === 0) {
+        data.push({
+          id: `classic:${subjectId}:-1`,
+          title: 'All Classes & Notes',
+          name: 'All Classes & Notes',
+          image: '',
+          parentId: subjectId,
+          videosCount: 0,
+          pdfsCount: 0,
+        });
+      }
+    }
+
     res.json({ success: true, batchId, subjectId, count: data.length, chapters: data, data });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to load chapters' });
   }
 });
 
-// 6. Disha Lectures & PDFs (Uses authenticated folder_contentsv3 + auto-unwraps nested topic folders)
+// 6. Lectures & PDFs (Supports folder_contentsv3 auto-unwrap, classic livecourseclassv3/concepts, and live-status items)
 app.get('/api/disha/lectures', async (req, res) => {
   try {
     const batchId = String(req.query.batchId || req.query.batch_id || '');
@@ -1565,19 +2602,52 @@ app.get('/api/disha/lectures', async (req, res) => {
       return;
     }
 
+    if (isEduTeriaApp()) {
+      const result = await getEduTeriaLectures(batchId, chapterId, isAllowedMediaUrl);
+      res.json({
+        success: true,
+        batchId,
+        subjectId,
+        chapterId,
+        lectures: result.lectures,
+        pdfs: result.pdfs,
+        subFolders: [],
+      });
+      return;
+    }
+    if (isFuturekulApp()) {
+      const result = await getFuturekulLectures(batchId, chapterId, isAllowedMediaUrl);
+      res.json({
+        success: true,
+        batchId,
+        subjectId,
+        chapterId,
+        lectures: result.lectures,
+        pdfs: result.pdfs,
+        subFolders: [],
+      });
+      return;
+    }
+
+    const custom = sanitizeCustomCreds(
+      req.headers['x-disha-token'] as string,
+      req.headers['x-disha-userid'] as string
+    );
     const effectiveCourseId = resolveEffectiveCourseId(batchId);
     const reqSlot = Math.min(
       TOTAL_LOAD_SLOTS,
       Math.max(1, Number((req as any).gbSlot || req.headers['x-gb-slot']) || 1)
     );
-    const owner = await getBatchOwnerCreds(effectiveCourseId, reqSlot);
+    const owner = isDefaultApp() ? await getBatchOwnerCreds(effectiveCourseId, reqSlot) : null;
+    const effToken = isDefaultApp() ? owner?.token : custom.token;
+    const effUserId = isDefaultApp() ? owner?.userId : custom.userId;
     const fetchFolderItems = async (parentId: string): Promise<any[]> => {
       try {
         const j = await dishaFolderContents(
           effectiveCourseId,
           parentId,
-          owner?.token,
-          owner?.userId
+          effToken,
+          effUserId
         );
         return Array.isArray(j?.data) ? j.data : [];
       } catch {
@@ -1585,22 +2655,53 @@ app.get('/api/disha/lectures', async (req, res) => {
       }
     };
 
-    const topItems = await fetchFolderItems(chapterId);
     const subFolders: any[] = [];
     const allMediaItems: any[] = [];
 
-    for (const item of topItems) {
-      const type = String(item.material_type || '').toUpperCase();
-      if (type === 'FOLDER') {
-        subFolders.push({
-          id: String(item.id || ''),
-          title: item.Title || item.title || item.name || 'Folder',
-          thumbnail: item.thumbnail || '',
-          videosCount: Number(item.videos_count ?? 0),
-          pdfsCount: Number(item.files_count ?? item.pdfs_count ?? item.notes_count ?? 0),
-        });
-      } else {
-        allMediaItems.push({ ...item, __resolvedParentId: chapterId });
+    if (chapterId.startsWith('liveonly:')) {
+      const liveItems = await fetchLiveStatusItems(effectiveCourseId, effToken, effUserId);
+      for (const it of liveItems) {
+        allMediaItems.push({ ...it, __resolvedParentId: '-1' });
+      }
+    } else if (chapterId.startsWith('rootmedia:')) {
+      const targetParentId = chapterId.slice('rootmedia:'.length) || '-1';
+      const topItems = await fetchFolderItems(targetParentId);
+      for (const item of topItems) {
+        if (!isFolderItem(item)) {
+          allMediaItems.push({ ...item, __resolvedParentId: targetParentId });
+        }
+      }
+    } else if (chapterId.startsWith('classic:')) {
+      const parts = chapterId.split(':');
+      const classicSid = parts[1] || subjectId.replace(/^classic:/, '') || '-1';
+      const classicTid = parts[2] || '-1';
+      const classicItems = await fetchClassicLectures(effectiveCourseId, classicSid, classicTid, effToken, effUserId);
+      for (const it of classicItems) {
+        allMediaItems.push({ ...it, __resolvedParentId: chapterId });
+      }
+    } else {
+      const topItems = await fetchFolderItems(chapterId);
+
+      for (const item of topItems) {
+        if (isFolderItem(item)) {
+          subFolders.push({
+            id: String(item.id || ''),
+            title: item.Title || item.title || item.name || 'Folder',
+            thumbnail: item.thumbnail || '',
+            videosCount: getFolderVideosCount(item),
+            pdfsCount: getFolderPdfsCount(item),
+          });
+        } else {
+          allMediaItems.push({ ...item, __resolvedParentId: chapterId });
+        }
+      }
+
+      if (!isDefaultApp() && topItems.length === 0) {
+        const cleanSid = subjectId.replace(/^classic:/, '') || '-1';
+        const classicItems = await fetchClassicLectures(effectiveCourseId, cleanSid, chapterId, effToken, effUserId);
+        for (const it of classicItems) {
+          allMediaItems.push({ ...it, __resolvedParentId: chapterId });
+        }
       }
     }
 
@@ -1872,13 +2973,23 @@ function mergeLectureItems(existing: any, incoming: any): any {
   return merged;
 }
 
+function getResolvedLectureCacheItem(key: string): any | undefined {
+  if (!key) return undefined;
+  const activeApp = getActiveAppContext();
+  const scopedKey = activeApp.isDefault ? key : `${activeApp.id}:${key}`;
+  return resolvedItemByIdCache.get(scopedKey);
+}
+
 function setResolvedLectureCacheItem(key: string, incoming: any): void {
   if (!key || !incoming || typeof incoming !== 'object') return;
-  const existing = resolvedItemByIdCache.get(key);
-  resolvedItemByIdCache.set(key, existing ? mergeLectureItems(existing, incoming) : incoming);
+  const activeApp = getActiveAppContext();
+  const scopedKey = activeApp.isDefault ? key : `${activeApp.id}:${key}`;
+  const existing = resolvedItemByIdCache.get(scopedKey);
+  resolvedItemByIdCache.set(scopedKey, existing ? mergeLectureItems(existing, incoming) : incoming);
 }
 
 function ensureVaultItemsIndexed(): void {
+  if (!isDefaultApp()) return;
   if (lastKnownGoodCache.size === vaultIndexedCount && resolvedItemByIdCache.size > 0) {
     return;
   }
@@ -1908,7 +3019,7 @@ try {
   // ignore
 }
 
-// Helper to find item in chapterId or its nested subfolders via authenticated folder_contentsv3
+// Helper to find item in chapterId or its nested subfolders via authenticated folder_contentsv3 (or classic Appx endpoints)
 async function findItemInChapterOrSubfolders(
   courseId: string,
   chapterId: string,
@@ -1919,13 +3030,34 @@ async function findItemInChapterOrSubfolders(
   if (!lectureId) return null;
   ensureVaultItemsIndexed();
   const cachedById =
-    resolvedItemByIdCache.get(`${courseId}:${lectureId}`) ||
-    resolvedItemByIdCache.get(lectureId);
+    getResolvedLectureCacheItem(`${courseId}:${lectureId}`) ||
+    getResolvedLectureCacheItem(lectureId);
   if (cachedById && (cachedById.file_link || cachedById.recording_schedule || cachedById.video_player_token || cachedById.pdf_link)) {
     return cachedById;
   }
 
   if (!chapterId) return cachedById || null;
+  if (chapterId.startsWith('classic:')) {
+    const parts = chapterId.split(':');
+    const items = await fetchClassicLectures(courseId, parts[1] || '-1', parts[2] || '-1', ownerToken, ownerUserId);
+    for (const it of items) {
+      if (it?.id) {
+        setResolvedLectureCacheItem(`${courseId}:${String(it.id)}`, it);
+        setResolvedLectureCacheItem(String(it.id), it);
+      }
+    }
+    return items.find((x: any) => String(x.id) === lectureId) || cachedById || null;
+  }
+  if (chapterId.startsWith('liveonly:')) {
+    const items = await fetchLiveStatusItems(courseId, ownerToken, ownerUserId);
+    for (const it of items) {
+      if (it?.id) {
+        setResolvedLectureCacheItem(`${courseId}:${String(it.id)}`, it);
+        setResolvedLectureCacheItem(String(it.id), it);
+      }
+    }
+    return items.find((x: any) => String(x.id) === lectureId) || cachedById || null;
+  }
   try {
     const folderJson = await dishaFolderContents(
       courseId,
@@ -1941,7 +3073,7 @@ async function findItemInChapterOrSubfolders(
       }
     }
     const direct = items.find((x: any) => String(x.id) === lectureId);
-    if (direct) return resolvedItemByIdCache.get(`${courseId}:${lectureId}`) || direct;
+    if (direct) return getResolvedLectureCacheItem(`${courseId}:${lectureId}`) || direct;
 
     const subFolders = items
       .filter((x: any) => String(x.material_type || '').toUpperCase() === 'FOLDER')
@@ -1964,7 +3096,7 @@ async function findItemInChapterOrSubfolders(
         }
       }
       const found = subItems.find((x: any) => String(x.id) === lectureId);
-      if (found) return resolvedItemByIdCache.get(`${courseId}:${lectureId}`) || found;
+      if (found) return getResolvedLectureCacheItem(`${courseId}:${lectureId}`) || found;
     }
 
     const level3Folders: any[] = [];
@@ -1985,7 +3117,7 @@ async function findItemInChapterOrSubfolders(
         }
       }
       const found2 = lfItems.find((x: any) => String(x.id) === lectureId);
-      if (found2) return resolvedItemByIdCache.get(`${courseId}:${lectureId}`) || found2;
+      if (found2) return getResolvedLectureCacheItem(`${courseId}:${lectureId}`) || found2;
     }
 
     for (const tf of level3Folders.slice(0, 25)) {
@@ -2003,7 +3135,7 @@ async function findItemInChapterOrSubfolders(
         }
       }
       const found3 = tfItems.find((x: any) => String(x.id) === lectureId);
-      if (found3) return resolvedItemByIdCache.get(`${courseId}:${lectureId}`) || found3;
+      if (found3) return getResolvedLectureCacheItem(`${courseId}:${lectureId}`) || found3;
     }
   } catch {
     // ignore
@@ -2360,15 +3492,49 @@ app.get('/api/disha/video', async (req, res) => {
       req.headers['x-disha-userid'] as string
     );
 
+    const activeApp = getActiveAppContext();
+    if (isEduTeriaApp() || isFuturekulApp()) {
+      const itemVid = isFuturekulApp()
+        ? await getFuturekulVideoById(rawBatchId, lectureId, chapterId, isAllowedMediaUrl)
+        : await getEduTeriaVideoById(rawBatchId, lectureId, chapterId, isAllowedMediaUrl);
+      if (!itemVid || (!itemVid.streamUrl && !itemVid.embedUrl)) {
+        res.status(404).json({
+          success: false,
+          error: `Video stream is not available for this ${isFuturekulApp() ? 'Futurekul' : 'Edu Teria'} class.`,
+        });
+        return;
+      }
+      res.json({
+        success: true,
+        data: {
+          id: itemVid.id,
+          title: itemVid.title,
+          thumbnail: itemVid.thumbnail,
+          duration: itemVid.duration,
+          date: itemVid.date,
+          isLive: itemVid.isLive,
+          videoId: itemVid.videoId,
+          embedUrl: itemVid.embedUrl,
+          streamUrl: itemVid.streamUrl,
+          qualities: itemVid.qualities || [],
+          drmLicenseUrl: itemVid.drmLicenseUrl || '',
+          drmLicenseToken: itemVid.drmLicenseToken || '',
+          drmCertificateUrl: '',
+          recordingType: itemVid.recordingType,
+        },
+      });
+      return;
+    }
+    const videoCacheKey = activeApp.isDefault ? lectureId : `${activeApp.id}:${lectureId}`;
     // Fast path: reuse globally cached fresh resolved video payload across all slots/users
     if (lectureId) {
-      const cachedVideo = resolvedVideoResponseCache.get(lectureId);
+      const cachedVideo = resolvedVideoResponseCache.get(videoCacheKey);
       if (cachedVideo && cachedVideo.expiresAt > Date.now() && isFreshResolvedVideoData(cachedVideo.payload)) {
         res.json({ success: true, data: cachedVideo.payload });
         return;
       }
       if (cachedVideo) {
-        resolvedVideoResponseCache.delete(lectureId);
+        resolvedVideoResponseCache.delete(videoCacheKey);
       }
     }
 
@@ -2546,7 +3712,7 @@ app.get('/api/disha/video', async (req, res) => {
     ) {
       try {
         const liveRes = await fetch(
-          `${DISHA_API}/get/live_video_details?stream_id=${encodeURIComponent(recordingSchedule)}&course_id=${encodeURIComponent(effectiveCourseId)}`,
+          `${activeApp.apiBase}/get/live_video_details?stream_id=${encodeURIComponent(recordingSchedule)}&course_id=${encodeURIComponent(effectiveCourseId)}`,
           {
             method: 'POST',
             headers: buildDishaHeaders(primaryToken, primaryUserId),
@@ -2606,49 +3772,59 @@ app.get('/api/disha/video', async (req, res) => {
             vidTry === discoveredMasterVideoId && discoveredMasterCourseId
               ? discoveredMasterCourseId
               : ownerCid;
-          const detailPath = `/get/fetchVideoDetailsById?course_id=${encodeURIComponent(cidForVid)}&video_id=${encodeURIComponent(vidTry)}&ytflag=0&folder_wise_course=1`;
-          const detailCacheKey = `${candOwner.userId}:${detailPath}`;
-          const blockedUntil = rateLimitedFetchVideoUsers.get(candOwner.userId) || 0;
+          const folderModes = activeApp.isDefault ? ['1'] : ['1', '0'];
+          const ytModes = activeApp.isDefault ? ['0'] : ['0', '1'];
+          for (const fwcMode of folderModes) {
+            if (!needsDetailFetch()) break;
+            for (const ytMode of ytModes) {
+              if (!needsDetailFetch()) break;
+              const detailPath = `/get/fetchVideoDetailsById?course_id=${encodeURIComponent(cidForVid)}&video_id=${encodeURIComponent(vidTry)}&ytflag=${ytMode}&folder_wise_course=${fwcMode}`;
+              const detailCacheKey = activeApp.isDefault
+                ? `${candOwner.userId}:${detailPath}`
+                : `${activeApp.id}:${candOwner.userId}:${detailPath}`;
+              const blockedUntil = activeApp.isDefault ? (rateLimitedFetchVideoUsers.get(candOwner.userId) || 0) : 0;
 
-          relayCandidates.push({
-            relayUrl: `${DISHA_API}${detailPath}`,
-            relayMethod: 'GET',
-            relayHeaders: {
-              'Auth-Key': 'appxapi',
-              'Client-Service': 'Appx',
-              'source': 'website',
-              'User-ID': candOwner.userId,
-              'Authorization': candOwner.token,
-            },
-          });
+              relayCandidates.push({
+                relayUrl: `${activeApp.apiBase}${detailPath}`,
+                relayMethod: 'GET',
+                relayHeaders: {
+                  'Auth-Key': 'appxapi',
+                  'Client-Service': 'Appx',
+                  'source': 'website',
+                  'User-ID': candOwner.userId,
+                  'Authorization': candOwner.token,
+                },
+              });
 
-          if (blockedUntil > Date.now() && !dishaResponseCache.has(detailCacheKey)) {
-            continue;
-          }
+              if (blockedUntil > Date.now() && !dishaResponseCache.has(detailCacheKey)) {
+                continue;
+              }
 
-          try {
-            const detailJson = await dishaGet(
-              detailPath,
-              candOwner.token,
-              candOwner.userId,
-              20 * 60 * 1000, // 20 minutes (within 30-min edge-cache-token & video_key lifetime)
-              false
-            );
-            if (detailJson?.data && typeof detailJson.data === 'object') {
-              const ok = await applyDetailObject(detailJson.data, vidTry);
-              if (ok) break;
-              dishaResponseCache.delete(detailCacheKey);
-              lastKnownGoodCache.delete(detailCacheKey);
+              try {
+                const detailJson = await dishaGet(
+                  detailPath,
+                  candOwner.token,
+                  candOwner.userId,
+                  20 * 60 * 1000, // 20 minutes (within 30-min edge-cache-token & video_key lifetime)
+                  false
+                );
+                if (detailJson?.data && typeof detailJson.data === 'object') {
+                  const ok = await applyDetailObject(detailJson.data, vidTry);
+                  if (ok) break;
+                  dishaResponseCache.delete(detailCacheKey);
+                  if (activeApp.isDefault) lastKnownGoodCache.delete(detailCacheKey);
+                }
+              } catch {
+                // try next mode / candidate
+              }
             }
-          } catch {
-            // try next candidate
           }
         }
       }
     }
 
-    // 3b. Cross-Batch Exact Sibling Resolver: ONLY matches the EXACT same lecture (exact same file_link, recording_schedule, or exact full Title including PART -X)
-    if (needsDetailFetch() && raw) {
+    // 3b. Cross-Batch Exact Sibling Resolver (Disha only): ONLY matches the EXACT same lecture (exact same file_link, recording_schedule, or exact full Title including PART -X)
+    if (activeApp.isDefault && needsDetailFetch() && raw) {
       const targetTitle = normalizeTitleExact(raw?.Title || raw?.title || '');
       const rawFl = raw?.file_link ? decryptDishaField(raw.file_link) || String(raw.file_link).trim() : '';
       const rawSched = String(raw?.recording_schedule || '').trim();
@@ -2711,7 +3887,7 @@ app.get('/api/disha/video', async (req, res) => {
           const blockedUntil = rateLimitedFetchVideoUsers.get(sOwner.userId) || 0;
 
           relayCandidates.push({
-            relayUrl: `${DISHA_API}${detailPath}`,
+            relayUrl: `${activeApp.apiBase}${detailPath}`,
             relayMethod: 'GET',
             relayHeaders: {
               'Auth-Key': 'appxapi',
@@ -2821,7 +3997,7 @@ app.get('/api/disha/video', async (req, res) => {
 
     if (lectureId && isFreshResolvedVideoData(responseData)) {
       const isLongLived = Boolean(responseData.videoId) || (!responseData.drmLicenseToken && !responseData.streamUrl.includes('edge-cache-token') && !responseData.streamUrl.startsWith('/api/disha/appx-hls'));
-      resolvedVideoResponseCache.set(lectureId, {
+      resolvedVideoResponseCache.set(videoCacheKey, {
         payload: responseData,
         expiresAt: Date.now() + (isLongLived ? 12 * 60 * 60 * 1000 : 18 * 60 * 1000),
       });
@@ -2873,11 +4049,9 @@ app.post('/api/disha/resolve-raw', async (req, res) => {
       effectiveCourseId
     );
     if (lectureId) {
-      const existing = resolvedItemByIdCache.get(lectureId) || {};
-      const merged = { ...existing, ...raw };
-      resolvedItemByIdCache.set(`${effectiveCourseId}:${lectureId}`, merged);
-      resolvedItemByIdCache.set(`${fetchCourseId}:${lectureId}`, merged);
-      resolvedItemByIdCache.set(lectureId, merged);
+      setResolvedLectureCacheItem(`${effectiveCourseId}:${lectureId}`, raw);
+      setResolvedLectureCacheItem(`${fetchCourseId}:${lectureId}`, raw);
+      setResolvedLectureCacheItem(lectureId, raw);
     }
     if (owner?.userId && lectureId) {
       const pathWithQuery = `/get/fetchVideoDetailsById?course_id=${encodeURIComponent(fetchCourseId)}&video_id=${encodeURIComponent(lectureId)}&ytflag=0&folder_wise_course=1`;
@@ -2946,8 +4120,10 @@ app.post('/api/disha/resolve-raw', async (req, res) => {
     };
 
     if (lectureId && isFreshResolvedVideoData(resolvedPayload)) {
+      const activeAppRaw = getActiveAppContext();
+      const rawCacheKey = activeAppRaw.isDefault ? lectureId : `${activeAppRaw.id}:${lectureId}`;
       const isLongLived = Boolean(resolvedPayload.videoId) || (!resolvedPayload.drmLicenseToken && !resolvedPayload.streamUrl.includes('edge-cache-token') && !resolvedPayload.streamUrl.startsWith('/api/disha/appx-hls'));
-      resolvedVideoResponseCache.set(lectureId, {
+      resolvedVideoResponseCache.set(rawCacheKey, {
         payload: resolvedPayload,
         expiresAt: Date.now() + (isLongLived ? 12 * 60 * 60 * 1000 : 18 * 60 * 1000),
       });
@@ -3171,34 +4347,41 @@ const resolveDishaPdfInfo = async (
       ])
     ).filter(Boolean);
     const candidateOwners = getCandidateCourseOwners(batchId || effectiveCourseId);
+    if (!isDefaultApp() && custom.token && custom.userId) {
+      candidateOwners.unshift({ userId: custom.userId, token: custom.token, ownerKey: 'custom' });
+    }
+    const fwcModes = isDefaultApp() ? ['1'] : ['1', '0'];
 
     for (const cOwner of candidateOwners.slice(0, 2)) {
       if (pdfInfo.pdfUrl) break;
       for (const cidTry of candidateCourseIds) {
         if (pdfInfo.pdfUrl) break;
-        try {
-          const detailJson = await dishaGet(
-            `/get/fetchVideoDetailsById?course_id=${encodeURIComponent(cidTry)}&video_id=${encodeURIComponent(cleanLectureId)}&ytflag=0&folder_wise_course=1`,
-            cOwner.token,
-            cOwner.userId,
-            9000000,
-            true
-          );
-          if (detailJson?.data && typeof detailJson.data === 'object') {
-            raw = raw ? { ...raw, ...detailJson.data } : detailJson.data;
-            resolvedItemByIdCache.set(`${effectiveCourseId}:${cleanLectureId}`, raw);
-            resolvedItemByIdCache.set(cleanLectureId, raw);
-            pdfInfo = extractPdfFromRaw(raw);
+        for (const fwcMode of fwcModes) {
+          if (pdfInfo.pdfUrl) break;
+          try {
+            const detailJson = await dishaGet(
+              `/get/fetchVideoDetailsById?course_id=${encodeURIComponent(cidTry)}&video_id=${encodeURIComponent(cleanLectureId)}&ytflag=0&folder_wise_course=${fwcMode}`,
+              cOwner.token,
+              cOwner.userId,
+              9000000,
+              isDefaultApp()
+            );
+            if (detailJson?.data && typeof detailJson.data === 'object') {
+              raw = raw ? { ...raw, ...detailJson.data } : detailJson.data;
+              setResolvedLectureCacheItem(`${effectiveCourseId}:${cleanLectureId}`, raw);
+              setResolvedLectureCacheItem(cleanLectureId, raw);
+              pdfInfo = extractPdfFromRaw(raw);
+            }
+          } catch {
+            // try next candidate
           }
-        } catch {
-          // try next candidate
         }
       }
     }
   }
 
-  // 3. Cross-batch / same-chapter PDF fallback so notes never fail to open
-  if (!pdfInfo.pdfUrl) {
+  // 3. Cross-batch / same-chapter PDF fallback (Disha only) so notes never fail to open
+  if (isDefaultApp() && !pdfInfo.pdfUrl) {
     const targetTitle = normalizeTitleBaseTopic(raw?.Title || raw?.title || '');
     const targetParent = String(raw?.__resolvedParentId || raw?.parent_id || chapterId || '');
     let bestPdf = { pdfUrl: '', pdfKey: '', isEncrypted: false };
@@ -3235,6 +4418,18 @@ app.get('/api/disha/pdf', async (req, res) => {
     const chapterId = String(req.query.chapterId || req.query.chapter_id || req.query.subjectId || '');
     const headerToken = (req.headers['x-disha-token'] as string) || (req.query.token as string) || undefined;
     const headerUserId = (req.headers['x-disha-userid'] as string) || (req.query.userId as string) || undefined;
+
+    if (isEduTeriaApp() || isFuturekulApp()) {
+      const itemPdf = isFuturekulApp()
+        ? await getFuturekulPdfById(batchId, lectureId, chapterId, isAllowedMediaUrl)
+        : await getEduTeriaPdfById(batchId, lectureId, chapterId, isAllowedMediaUrl);
+      if (!itemPdf?.pdfUrl) {
+        res.status(404).json({ success: false, error: 'PDF not available for this item.' });
+        return;
+      }
+      res.json({ success: true, data: itemPdf });
+      return;
+    }
 
     const { raw, pdfInfo } = await resolveDishaPdfInfo(batchId, lectureId, chapterId, headerToken, headerUserId);
 
@@ -3315,7 +4510,7 @@ const handleMediaProxy = async (req: express.Request, res: express.Response) => 
       headers: {
         'User-Agent': BROWSER_UA,
         'Accept': '*/*',
-        'Referer': 'https://dishaonlineclasses.classx.co.in/',
+        'Referer': `${getActiveAppContext().webOrigin}/`,
       },
     });
 
@@ -3385,7 +4580,7 @@ app.get(['/api/disha-player', '/api/player-page-proxy'], async (req, res) => {
       headers: {
         'User-Agent': BROWSER_UA,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Referer': 'https://dishaonlineclasses.classx.co.in/',
+        'Referer': `${getActiveAppContext().webOrigin}/`,
       },
     });
 
@@ -3479,11 +4674,12 @@ app.all('/api/mp/*', async (req, res) => {
       }
     }
 
+    const activeAppWeb = getActiveAppContext().webOrigin;
     const isClassxCdn = /transcoded-videos|liveclasses\.cloud-front\.in|pull-dq\.classx\.co\.in/i.test(decodedUrl);
     const fetchHeaders: Record<string, string> = {
       'User-Agent': BROWSER_UA,
-      'Origin': isClassxCdn ? 'https://dishaonlineclasses.classx.co.in' : APPX_PLAY_ORIGIN,
-      'Referer': isClassxCdn ? 'https://dishaonlineclasses.classx.co.in/' : `${APPX_PLAY_ORIGIN}/`,
+      'Origin': isClassxCdn ? activeAppWeb : APPX_PLAY_ORIGIN,
+      'Referer': isClassxCdn ? `${activeAppWeb}/` : `${APPX_PLAY_ORIGIN}/`,
       'Accept': (req.headers['accept'] as string) || '*/*',
     };
     if (req.headers['content-type']) {
@@ -3584,10 +4780,16 @@ app.all('/api/mp/*', async (req, res) => {
 // 12. Real Live Lecture System (/api/disha/live)
 app.get('/api/disha/live', async (req, res) => {
   try {
+    if (isEduTeriaApp() || isFuturekulApp()) {
+      res.json({ success: true, count: 0, items: [], data: [] });
+      return;
+    }
     const rawBatchId = String(req.query.batchId || req.query.batch_id || 'all').trim();
     const batchNameLookup = new Map<string, { name: string; thumbnail: string }>();
-    for (const b of BUILTIN_BATCH_CATALOG) {
-      batchNameLookup.set(String(b.id), { name: b.name, thumbnail: b.thumbnail });
+    if (isDefaultApp()) {
+      for (const b of BUILTIN_BATCH_CATALOG) {
+        batchNameLookup.set(String(b.id), { name: b.name, thumbnail: b.thumbnail });
+      }
     }
 
     const cleanDishaTextOrUrl = (val: any): string => {
@@ -3713,10 +4915,40 @@ app.get('/api/disha/live', async (req, res) => {
       };
     };
 
-    const targetCourseIds =
-      rawBatchId && rawBatchId !== 'all'
-        ? [resolveEffectiveCourseId(rawBatchId)]
-        : ['57', '58', '59', '61', '87', '89'];
+    let targetCourseIds: string[] = [];
+    if (rawBatchId && rawBatchId !== 'all') {
+      targetCourseIds = [resolveEffectiveCourseId(rawBatchId)];
+    } else if (isDefaultApp()) {
+      targetCourseIds = ['57', '58', '59', '61', '87', '89'];
+    } else {
+      const customLive = sanitizeCustomCreds(
+        req.headers['x-disha-token'] as string,
+        req.headers['x-disha-userid'] as string
+      );
+      if (customLive.token && customLive.userId) {
+        const myRes = await dishaGet(
+          `/get/mycourse?userid=${encodeURIComponent(customLive.userId)}&start=0&folder_wise_course=1`,
+          customLive.token,
+          customLive.userId,
+          45000,
+          false
+        ).catch(() => ({ data: [] }));
+        const rows = Array.isArray(myRes?.data) ? myRes.data : [];
+        targetCourseIds = rows
+          .slice(0, 8)
+          .map((c: any) => String(c?.id || c?.course_id || '').trim())
+          .filter(Boolean);
+        for (const c of rows) {
+          const cid = String(c?.id || c?.course_id || '').trim();
+          if (cid) {
+            batchNameLookup.set(cid, {
+              name: String(c?.course_name || c?.name || `Batch #${cid}`),
+              thumbnail: String(c?.course_thumbnail || c?.thumbnail || '/assets/aistudio/hrry-logo_20a2e5c1.png'),
+            });
+          }
+        }
+      }
+    }
 
     const liveNow: any[] = [];
     const upcoming: any[] = [];
@@ -4398,8 +5630,8 @@ async function resolveLectureDownloadSource(params: {
   let primaryUserId = custom.userId || owner?.userId;
 
   let raw: any = lectureId
-    ? resolvedItemByIdCache.get(`${effectiveCourseId}:${lectureId}`) ||
-      resolvedItemByIdCache.get(lectureId) ||
+    ? getResolvedLectureCacheItem(`${effectiveCourseId}:${lectureId}`) ||
+      getResolvedLectureCacheItem(lectureId) ||
       null
     : null;
 
@@ -4418,7 +5650,9 @@ async function resolveLectureDownloadSource(params: {
 
   // 0. Check globally cached resolved video payload first
   if (lectureId) {
-    const cachedVideo = resolvedVideoResponseCache.get(lectureId);
+    const activeAppDl = getActiveAppContext();
+    const dlCacheKey = activeAppDl.isDefault ? lectureId : `${activeAppDl.id}:${lectureId}`;
+    const cachedVideo = resolvedVideoResponseCache.get(dlCacheKey);
     if (cachedVideo && cachedVideo.expiresAt > Date.now() && isFreshResolvedVideoData(cachedVideo.payload)) {
       const p = cachedVideo.payload;
       if (!extracted.streamUrl && p.streamUrl && (isAllowedMediaUrl(p.streamUrl) || p.streamUrl.startsWith('/api/disha/appx-hls'))) {
@@ -4530,7 +5764,7 @@ async function resolveLectureDownloadSource(params: {
         const blockedUntil = rateLimitedFetchVideoUsers.get(candOwner.userId) || 0;
 
         relayCandidates.push({
-          relayUrl: `${DISHA_API}${detailPath}`,
+          relayUrl: `${getActiveAppContext().apiBase}${detailPath}`,
           relayMethod: 'GET',
           relayHeaders: {
             'Auth-Key': 'appxapi',
@@ -4562,8 +5796,8 @@ async function resolveLectureDownloadSource(params: {
     }
   }
 
-  // 3. Cross-batch exact sibling fallback
-  if (!hasDownloadableSource() && raw) {
+  // 3. Cross-batch exact sibling fallback (Disha only to prevent cross-app cache leakage)
+  if (isDefaultApp() && !hasDownloadableSource() && raw) {
     const targetTitle = normalizeTitleExact(raw?.Title || raw?.title || '');
     const rawFl = raw?.file_link ? decryptDishaField(raw.file_link) || String(raw.file_link).trim() : '';
     const rawSched = String(raw?.recording_schedule || '').trim();

@@ -1,22 +1,41 @@
 import React, { useState } from 'react';
 import {
+  ArrowLeft,
   ArrowRight,
   Eye,
   EyeOff,
   Loader2,
   ShieldCheck,
+  X,
 } from 'lucide-react';
-import { loginDishaDirect, saveDishaCreds } from '../lib/dishaApi';
+import {
+  SelectedApp,
+  loginDishaDirect,
+  saveDishaCreds,
+} from '../lib/dishaApi';
 
 interface DishaLoginGateModalProps {
   logoUrl: string;
+  selectedApp?: SelectedApp | null;
+  onChangeApp?: () => void;
+  allowDismiss?: boolean;
+  promptMessage?: string | null;
+  onDismiss?: () => void;
   onLoggedIn: () => void;
 }
 
 export const DishaLoginGateModal: React.FC<DishaLoginGateModalProps> = ({
   logoUrl,
+  selectedApp,
+  onChangeApp,
+  allowDismiss = false,
+  promptMessage = null,
+  onDismiss,
   onLoggedIn,
 }) => {
+  const appId = selectedApp?.id || 'default';
+  const appName = selectedApp?.name || 'Disha Online Classes';
+
   const [authMode, setAuthMode] = useState<'credentials' | 'token'>('credentials');
   const [phoneInput, setPhoneInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
@@ -38,48 +57,54 @@ export const DishaLoginGateModal: React.FC<DishaLoginGateModalProps> = ({
         await loginDishaDirect(phoneInput, passwordInput);
         setStatusMsg({
           type: 'ok',
-          text: 'Disha account verified! Opening hrrydoc...',
+          text: `${appName} account verified! Opening portal...`,
         });
         window.setTimeout(() => {
           onLoggedIn();
-        }, 380);
+        }, 360);
       } else {
         const cleanUid = userIdInput.trim();
         const cleanTok = tokenInput.trim();
         if (!cleanUid || cleanTok.length < 25) {
           setStatusMsg({
             type: 'err',
-            text: 'Please enter a valid Disha User ID and JWT Token.',
+            text: `Please enter a valid ${appName} User ID and JWT Token.`,
           });
           setLoading(false);
           return;
         }
         const checkRes = await fetch('/api/public/disha-record', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: cleanUid, token: cleanTok }),
+          headers: {
+            'Content-Type': 'application/json',
+            'x-app-id': appId,
+          },
+          body: JSON.stringify({ userId: cleanUid, token: cleanTok, appId }),
         });
         const checkJson = await checkRes.json().catch(() => null);
         if (!checkRes.ok || !checkJson?.success) {
-          throw new Error(checkJson?.error || 'Invalid Disha User ID or JWT Token.');
+          throw new Error(checkJson?.error || `Invalid ${appName} User ID or JWT Token.`);
         }
-        saveDishaCreds({
-          userId: cleanUid,
-          token: cleanTok,
-          name: checkJson?.data?.name || '',
-        });
+        saveDishaCreds(
+          {
+            userId: cleanUid,
+            token: cleanTok,
+            name: checkJson?.data?.name || '',
+          },
+          appId
+        );
         setStatusMsg({
           type: 'ok',
-          text: 'Disha token verified! Opening hrrydoc...',
+          text: `${appName} token verified! Opening portal...`,
         });
         window.setTimeout(() => {
           onLoggedIn();
-        }, 380);
+        }, 360);
       }
     } catch (err: any) {
       setStatusMsg({
         type: 'err',
-        text: err?.message || 'Disha login failed. Check your details.',
+        text: err?.message || `Login failed on ${appName}. Check your details.`,
       });
     } finally {
       setLoading(false);
@@ -87,8 +112,45 @@ export const DishaLoginGateModal: React.FC<DishaLoginGateModalProps> = ({
   };
 
   return (
-    <div className="hd-splash !z-[90] !justify-center !p-4 overflow-y-auto">
-      <div className="hd-sheet my-auto">
+    <div
+      className={
+        allowDismiss
+          ? 'fixed inset-0 z-[120] bg-black/75 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto'
+          : 'hd-splash !z-[90] !justify-center !p-4 overflow-y-auto'
+      }
+      onClick={allowDismiss && onDismiss ? onDismiss : undefined}
+    >
+      <div
+        className="hd-sheet my-auto relative"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Top utility bar */}
+        <div className="flex items-center justify-between gap-2 mb-3">
+          {onChangeApp ? (
+            <button
+              type="button"
+              onClick={onChangeApp}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/[0.06] hover:bg-orange-500/15 border border-white/10 hover:border-orange-400/40 text-slate-300 hover:text-amber-200 text-[11.5px] font-bold transition-colors cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Change App</span>
+            </button>
+          ) : (
+            <span />
+          )}
+
+          {allowDismiss && onDismiss && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label="Close login modal"
+              className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/12 flex items-center justify-center text-slate-300 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
         <div className="hd-sheet-head">
           <img
             src={logoUrl}
@@ -97,9 +159,10 @@ export const DishaLoginGateModal: React.FC<DishaLoginGateModalProps> = ({
               (e.target as HTMLImageElement).style.display = 'none';
             }}
           />
-          <h3 data-gb-brand="1">hrrydoc</h3>
+          <h3 data-gb-brand="1">{appName}</h3>
           <p>
-            Sign in with your Disha Online Classes account to access live schedules, lectures, and PDF notes.
+            {promptMessage ||
+              `Sign in once with your ${appName} account to access batches, lectures, test series, and PDF notes.`}
           </p>
         </div>
 
@@ -151,13 +214,13 @@ export const DishaLoginGateModal: React.FC<DishaLoginGateModalProps> = ({
                   required
                   value={passwordInput}
                   onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Enter your Disha password"
+                  placeholder={`Enter your ${appName} password`}
                   className="!pr-11"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword((prev) => !prev)}
-                  className="absolute top-1/2 right-2.5 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700"
+                  className="absolute top-1/2 right-2.5 -translate-y-1/2 p-1.5 text-slate-400 hover:text-amber-300 cursor-pointer"
                   aria-label="Toggle password visibility"
                 >
                   {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -166,7 +229,7 @@ export const DishaLoginGateModal: React.FC<DishaLoginGateModalProps> = ({
             </>
           ) : (
             <>
-              <label>Disha User ID</label>
+              <label>{appName} User ID</label>
               <input
                 type="text"
                 required
@@ -181,7 +244,7 @@ export const DishaLoginGateModal: React.FC<DishaLoginGateModalProps> = ({
                 required
                 value={tokenInput}
                 onChange={(e) => setTokenInput(e.target.value)}
-                placeholder="Paste your Disha JWT Token..."
+                placeholder="Paste your JWT Token..."
                 className="font-mono"
               />
             </>
@@ -192,16 +255,16 @@ export const DishaLoginGateModal: React.FC<DishaLoginGateModalProps> = ({
               <Loader2 className="h-4 w-4 animate-spin" />
             ) : (
               <>
-                <span>Continue to hrrydoc</span>
+                <span>Continue to {appName}</span>
                 <ArrowRight className="h-4 w-4" />
               </>
             )}
           </button>
         </form>
 
-        <div className="mt-4 flex items-center justify-center gap-1.5 text-[11px] font-medium text-[#7b7b88]">
-          <ShieldCheck className="h-3.5 w-3.5 text-[#3338c9] shrink-0" />
-          <span>Protected direct verification with Disha API</span>
+        <div className="mt-4 flex items-center justify-center gap-1.5 text-[11px] font-medium text-slate-400">
+          <ShieldCheck className="h-3.5 w-3.5 text-orange-400 shrink-0" />
+          <span>Direct verification with {appName} API</span>
         </div>
       </div>
     </div>
